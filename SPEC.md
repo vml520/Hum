@@ -1,0 +1,301 @@
+# HUM SECURITY PROTOCOL
+## Technical Specification — v0.1.0
+
+**Document Classification:** Public Architecture Brief
+**Status:** Pre-release · reference implementation · not yet independently audited
+**Domain:** Headless machine-to-machine authentication
+**Cryptographic Foundation:** Standard primitives only — HKDF-SHA-256, HMAC-SHA-256, Ed25519 / ECDSA P-256, X25519 / ECDH P-256 / ML-KEM-768, ChaCha20-Poly1305 / AES-256-GCM
+
+---
+
+## 1. PRODUCT IDENTITY
+
+| Field | Value |
+|---|---|
+| **Product Name** | Hum (Hum Protocol) |
+| **Category** | Identity and trust protocol for headless networks |
+| **Target Market** | DePIN, Industrial IoT, Autonomous Agent Networks, Edge Compute, M2M fleets |
+| **Core Proposition** | Hardware-anchored device identity plus a verifiable authentication history (the *winding*): a copied identity is detected cryptographically, not guessed at by behavior |
+| **License** | MIT — free for commercial and non-commercial use |
+
+Hum is an alternative to the trust machinery usually built around headless fleets — certificate authorities, certificate lifecycles, behavioral clone detection — not to cryptography itself. Every primitive it uses is standard and widely reviewed; what is new is how they are put together. (WireGuard is the model: a new protocol, built only from vetted parts.)
+
+---
+
+## 2. THE PROBLEM STATEMENT
+
+Headless, unattended networks are hard to secure with the usual tools:
+
+1. **Key extractability.** Keys kept in software can be copied by anyone who reaches the device's storage.
+2. **Cloneability.** A copied key works anywhere, as often as wanted, and nothing in a plain key check notices.
+3. **Reactive quarantine.** Clones are usually found by behavioral heuristics — slow, costly, and prone to false positives.
+4. **State drift.** Power loss and dropped connections leave devices and servers disagreeing about state, and legitimate devices get locked out.
+5. **Operational weight.** Running a certificate authority and rotating certificates is a lot of machinery for a fleet of sensors.
+
+---
+
+## 3. THE CORE IDEA
+
+Hum pairs **possession of a key** with **proof of history**.
+
+- **Identity.** Each device has a key that lives in an *anchor* — ideally secure hardware (TPM 2.0, secure element) where the private key can't be extracted. The device's ID is a hash of its public key.
+- **History (the winding).** Every successful authentication turns the device's *winding* once. The winding count `k` goes up by one, and the winding state advances through a one-way function:
+
+  ```
+  w(k+1) = HKDF-SHA-256(salt = w(k), ikm = Z, info = "winding advance" ‖ transcript)
+  ```
+
+  where `Z` is the fresh secret from that session's key exchange. The state can't be calculated linearly, run backwards, or skipped ahead; computing it requires both the previous state and a secret only the two ends of that session hold. The current state is therefore proof of the device's whole history with the Target.
+
+To authenticate, a device proves both: a **signature** with its identity key, and a **MAC with its current winding state**. If an identity is ever copied, the copy and the original end up with different histories — a **fork** — and the Target sees it the next time either presents its history (§5.9).
+
+*Position vs. count.* The original concept separated a drift-prone *phase* from a conserved integer *winding number*. Hum keeps the count (`k`, conserved and checked exactly) and replaces the continuous phase with a cryptographic state that only moves forward.
+
+---
+
+## 4. ARCHITECTURE
+
+### 4.1 The Source (Incarnate Vessel)
+- **Form:** a headless device, VM or service.
+- **Anchor:** v0.1 ships a software anchor (key file). TPM 2.0 and secure elements plug into the same interface (v0.2–v0.3).
+- **Role:** holds its identity key and winding state; proves itself to the Target.
+- **Language:** Python reference implementation (v0.1); Rust crate and C bindings planned.
+
+### 4.2 The Target (Disembodied Oracle)
+- **Form:** a long-running process (v0.1); serverless and managed-database deployments later.
+- **Role:** issues one-time enrollment tokens, verifies Sources, keeps the ledger, opens sessions.
+- **State:** SQLite ledger with secrets encrypted at rest and a hash-chained event log.
+
+### 4.3 The Transport
+- **v0.1:** TCP with length-prefixed frames. The handshake is transport-independent ("sans-IO"), so UDP, serial links, message queues or a TLS tunnel can carry it.
+
+---
+
+## 5. TECHNICAL SPECIFICATIONS
+
+### 5.1 Cipher Suites
+Fixed per device at enrollment and never negotiated afterwards, so there is nothing to downgrade.
+
+| ID | Name | Key exchange | Session encryption | Notes |
+|---|---|---|---|---|
+| 1 | `HUM_X25519_CHACHA20POLY1305_SHA256` | X25519 | ChaCha20-Poly1305 | default |
+| 2 | `HUM_P256_AES256GCM_SHA256` | ECDH P-256 | AES-256-GCM | only FIPS-approved algorithms |
+| 3 | `HUM_X25519MLKEM768_CHACHA20POLY1305_SHA256` | X25519 + ML-KEM-768 (hybrid) | ChaCha20-Poly1305 | post-quantum key exchange |
+
+### 5.2 Identity Key Types
+| ID | Algorithm | Typical anchor |
+|---|---|---|
+| 1 | Ed25519 | software, some secure elements |
+| 2 | ECDSA P-256 with SHA-256 | TPM 2.0, most secure elements, HSMs |
+
+### 5.3 Primitives
+| Function | Primitive |
+|---|---|
+| Challenge nonces | 256-bit, OS CSPRNG |
+| Key exchange | per suite (§5.1), fresh ephemeral keys every handshake |
+| Identity proof | Ed25519 or ECDSA P-256 signature over the transcript |
+| Winding proof | HMAC-SHA-256 keyed from the winding state, over the transcript |
+| Winding advance | HKDF-SHA-256 (RFC 5869) |
+| Session keys | HKDF-SHA-256 over `Z ‖ w(k+1)`, salted with the final transcript hash |
+| Session encryption | AEAD per suite; nonce = IV ⊕ sequence number |
+| Ledger integrity | SHA-256 hash chain over all events (Merkle tree with signed heads planned) |
+| Secrets at rest (Target) | ChaCha20-Poly1305 under a ledger key kept outside the database |
+
+### 5.4 Wire Format
+Every message is `"HUM" ‖ version (1) ‖ type (1) ‖ fields`, with a fixed field list per type: exactly one encoding per message. Field kinds: `u8`, `u64` (big-endian), fixed-length bytes, `var` (2-byte length, ≤ 2048), `blob` (4-byte length, ≤ 64 KiB + 16). Parsing is strict: wrong magic or version, unknown type, truncation or trailing bytes are all rejected.
+
+| Type | Message | Fields |
+|---|---|---|
+| 1 | ENROLL_HELLO | suite, key_type, device_pub, token_id (16), eph, nonce (32) |
+| 2 | HELLO | suite, device_id (16), eph, nonce (32) |
+| 3 | CHALLENGE | eph, nonce (32), sig |
+| 4 | ENROLL_PROOF | sig, mac (32) |
+| 5 | PROOF | k (u64), flags (u8), sig, mac (32) |
+| 6 | ACK (State Acknowledgment) | k (u64), sig |
+| 7 | REJECT | code: 1 = try later (rate limited), 2 = denied — deliberately uninformative |
+| 8 | RECORD | seq (u64), data (AEAD ciphertext) |
+
+PROOF flag bit 0 = **RETRY**: "my last attempt from this winding state was never acknowledged."
+
+### 5.5 Transcript and Signatures
+Both sides hash every handshake message, in order, into a running transcript (`TH = SHA-256(TH ‖ len ‖ message)`, starting from a label that separates enrollment from a session). Every signature and MAC covers the transcript, binding it to this conversation's ephemeral keys, nonces, suite and identities. Signed data is prefixed with a role label (`target challenge`, `device proof`, `device enrollment`, `target ack`), so a signature made for one step can't be used at another. In PROOF the MAC is computed first and the signature then covers it, so nobody can alter the MAC (or the flags or count) in transit without breaking the signature.
+
+### 5.6 Key Schedule
+```
+Z          = key-exchange secret (X25519 / ECDH; hybrid: X25519 ‖ ML-KEM shared secret)
+mac        = HMAC(HKDF(w(k), "winding proof"), TH_mac)
+w(0)       = HKDF(salt = token, ikm = Z, "enrollment winding" ‖ TH3)           (enrollment)
+w(k+1)     = HKDF(salt = w(k),  ikm = Z, "winding advance" ‖ TH3)              (session)
+keys, IVs  = HKDF(salt = TH4, ikm = Z ‖ w_new, "session keys", 88 bytes)
+```
+`TH3` is the transcript after the proof, `TH4` after the acknowledgment. Every HKDF `info` is prefixed with `hum/1`.
+
+### 5.7 Protocol Flow
+```
+┌─────────────────────────────────────────────────────────────┐
+│ ENROLLMENT (once per device)                                │
+│  Operator: Target issues a one-time bundle (Target public   │
+│    key + token, 24 h default) delivered to the device       │
+│    privately                                                │
+│  1. Source → Target: ENROLL_HELLO (suite, device key,       │
+│     token id, key share, nonce)                             │
+│  2. Target → Source: CHALLENGE, signed by the Target        │
+│     (the device checks it against the pinned key)           │
+│  3. Source → Target: ENROLL_PROOF (device signature +       │
+│     token MAC)                                              │
+│  4. Target → Source: ACK k = 0. Both now hold w(0).         │
+└─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
+│ SESSION (every connection)                                  │
+│  1. Source → Target: HELLO (device ID, key share, nonce)    │
+│  2. Target → Source: CHALLENGE (key share, nonce,           │
+│     Target signature) — impostor Targets stop here          │
+│  3. Source → Target: PROOF (k, flags, device signature,     │
+│     winding MAC)                                            │
+│  4. Target: verifies the signature, then the winding (§5.9) │
+│  5. Target → Source: State Acknowledgment (new k, signed)   │
+│     — the sync anchor; both sides advance to w(k+1)         │
+│  6. Encrypted channel (RECORDs)                             │
+└─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
+│ SIGN-OFF (planned, v0.2)                                    │
+│  Target-signed Checkpoint Token; fast resumption for        │
+│  devices whose hardware signs slowly                        │
+└─────────────────────────────────────────────────────────────┘
+```
+
+### 5.8 Device Rules
+1. Pin the Target's public key from the bundle; refuse any CHALLENGE or ACK it didn't sign.
+2. Before sending a PROOF, save that an attempt is pending; send RETRY if one already was.
+3. Save the new winding (and clear "pending") only after a valid signed ACK, atomically, before using the session.
+4. Run one handshake at a time (a lock on the device directory); overlapping handshakes would race to save the winding.
+
+### 5.9 Target Winding Rules
+The ledger keeps each device's current winding `(k, w)` and the previous one. A PROOF is checked only after its signature verifies against the enrolled key.
+
+| Presented | Outcome |
+|---|---|
+| current `k`, valid MAC | accepted; winding advances |
+| previous `k`, valid MAC, **RETRY** set | accepted once more from the previous state (lost acknowledgment / power loss) |
+| previous `k` without RETRY | **fork** — an honest device that never tried from that state didn't advance it; someone else did |
+| anything else | **fork** |
+| invalid signature | refused (counted for rate limiting); never a fork, so nobody can get a device quarantined without its key |
+
+A fork quarantines the identity: both copies are refused until an operator releases it and the device enrolls again with a new token. The Target can tell that a copy exists, not which device is genuine.
+
+---
+
+## 6. SECURITY PROPERTIES
+
+"Tested" means the reference implementation has an automated test that attacks it (`tests/`).
+
+| Threat | Mitigation | Status |
+|---|---|---|
+| **Key extraction** | Hardware anchors keep the private key non-exportable | TPM / secure element anchors planned (v0.2–v0.3); a software anchor can be copied |
+| **Device cloning** | Two histories for one identity are detected as a fork and quarantined | Tested: every ordering of original and clone, restored backups, a clone lying about a retry |
+| **Replay** | Fresh ephemeral keys and nonces; proofs bound to the transcript | Tested |
+| **Man-in-the-middle** | Both sides sign the transcript including both key shares | Tested: substituted shares in either direction |
+| **Impostor Target** | Pinned Target key; the device proves nothing to an unsigned challenge | Tested |
+| **Impostor device** | Signature by the enrolled key; device ID = hash of the key | Tested |
+| **State desync** | One-step recovery with the signed RETRY flag | Tested: lost ACKs, repeated loss, crash before saving |
+| **Rollback** | Signed State Acknowledgments; old states are forks | Tested |
+| **Tampering** | Strict parsing, signatures, AEAD | Tested: every message, bit by bit; fuzzing |
+| **Downgrade** | Suite fixed at enrollment; version byte fixed | Tested |
+| **Lockout by an attacker** | Failures limited per network address, never per device ID; altered proofs can't trigger quarantine | Tested |
+| **Eavesdropping, later key theft** | Ephemeral key exchange gives forward secrecy | By construction |
+| **Quantum attacker recording traffic** | Suite 3 hybrid key exchange (ML-KEM-768) | Session confidentiality only; authentication is still classical |
+| **Compromised Target** | — | Out of scope: the Target is trusted |
+| **Compromised device while running** | Measured-boot attestation planned | Not covered in v0.1 |
+
+See `SECURITY.md` for the full threat model and limitations.
+
+---
+
+## 7. QUARANTINE MODEL
+
+**Cryptographic exclusion.** A party without the enrolled key can't produce a valid proof; a party with a different history produces a fork. No blacklist is needed for either.
+
+**Fork quarantine.** Automatic and deterministic (§5.9). Logged with the presented and expected winding counts.
+
+**Administrative controls (layered defense):**
+- Rate limiting per network address (default 10 failures / 60 s → 5-minute cooldown).
+- Release and re-enrollment by an operator (`hum target release`, then a new token).
+- Forensic log of every enrollment, session, refusal, fork and release, hash-chained so edits are detectable (`hum target log --verify`).
+
+---
+
+## 8. INTEGRATION SURFACE
+
+| Component | Status |
+|---|---|
+| `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
+| `hum` CLI — `target init / token / serve / devices / log / release`, `source enroll / send / status` | **v0.1** |
+| TPM 2.0 anchor (tested against a software TPM) | planned v0.2 |
+| Secure element anchors (e.g. ATECC608, SE050) | planned v0.3 |
+| Rust crate, C FFI for embedded | planned |
+| Target daemon API (REST/gRPC), Prometheus metrics | planned |
+| `hum-sentinel` dashboard: fleet view, fork and drift alerts, log export | planned |
+
+---
+
+## 9. PERFORMANCE CHARACTERISTICS
+
+Measured with the Python reference implementation (Python 3.12, Intel Core i5-8257U at 1.4 GHz, macOS 15.8), both sides in one process, including a durable ledger write:
+
+| Suite | Full session handshake (median) | Handshake bytes (HELLO + CHALLENGE + PROOF + ACK) |
+|---|---|---|
+| 1 (X25519) | ≈ 2.9 ms | ≈ 420 |
+| 2 (P-256) | ≈ 3.0 ms | ≈ 490 |
+| 3 (hybrid post-quantum) | ≈ 3.3 ms | ≈ 2,700 |
+
+The State Acknowledgment is 79–87 bytes. On real hardware the anchor dominates: a discrete TPM typically takes tens of milliseconds or more per signature. Targets for microcontrollers (e.g. Cortex-M4) apply to the planned C implementation and have not been measured.
+
+---
+
+## 10. DEPLOYMENT MODELS
+
+| Model | Description |
+|---|---|
+| **Hosted** | A provider runs the Target; operators manage Sources |
+| **On-Premise** | The Target runs in the operator's own infrastructure |
+| **Air-Gapped** | Fully offline; Hum needs no outside service |
+| **Hybrid** | Hosted Target with an on-premise ledger replica (planned) |
+
+---
+
+## 11. STANDARDS
+
+- **Suite 2** uses only FIPS-approved algorithms (ECDH P-256, ECDSA P-256, AES-256-GCM, HKDF and HMAC with SHA-256). FIPS 140-3 validation applies to the cryptographic module, so regulated deployments should run on a validated module or hardware.
+- **Suite 3** adds ML-KEM-768 (FIPS 203) in a hybrid with X25519, as is being adopted for TLS.
+- Ed25519 is included in FIPS 186-5; X25519 and ChaCha20-Poly1305 are not FIPS-approved.
+- Organizational certifications (SOC 2, ISO 27001) and industrial standards (IEC 62443) apply to whoever builds and operates a system with Hum, not to the protocol itself.
+
+---
+
+## 12. ROADMAP
+
+**v0.1 (current)** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
+**v0.2** — TPM 2.0 anchor; Sign-off / Checkpoint Tokens and fast resumption; Merkle ledger with signed heads
+**v0.3** — Device attestation (TPM quotes); secure element anchors; Rust SDK
+**v0.4** — Target daemon API, metrics, Sentinel dashboard
+**v1.0** — Independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen
+
+---
+
+## 13. RESOURCES
+
+- **Repository:** `github.com/vml520/Hum`
+- **Overview and quick start:** `README.md`
+- **Threat model and vulnerability reporting:** `SECURITY.md`
+
+---
+
+### A Note on the Name
+
+"Hum" is retained from the original calendar-coherence engine as an homage to the protocol's conceptual origin: the recognition that recurring structures on a circle carry a history — a *hum* — that can be counted and verified. The calendar was the first circle. In the protocol, every authentication is one more turn, and the turns are the proof.
+
+---
+
+*This specification is a living document. The cryptography is standard; the engineering evolves.*

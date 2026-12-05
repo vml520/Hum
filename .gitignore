@@ -1,0 +1,13 @@
+.DS_Store
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+*.egg-info/
+# local Target and device directories hold private keys
+*.key
+ledger.sqlite*
+.handshake.lock

@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hum-protocol"
+version = "0.1.0"
+description = "Hum: identity and trust for headless networks, built only from vetted cryptography"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Victor Luna" }]
+requires-python = ">=3.9"
+dependencies = ["cryptography>=48"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security :: Cryptography",
+  "Topic :: System :: Networking",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.scripts]
+hum = "hum.cli:main"
+
+[tool.setuptools]
+packages = ["hum"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "tests"]
