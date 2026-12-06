@@ -6,6 +6,7 @@ import ipaddress
 import os
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import threading
@@ -331,13 +332,30 @@ def test_idle_and_close_timeouts(tmp_path):
     assert idle == b"" and idle_time < 5 and quiet == b"" and quiet_time < 5
 
 
+class QuietHTTPServer(http.server.ThreadingHTTPServer):
+    """The standard library's HTTP server, minus the reverse-DNS lookup of its own address at
+    startup (which can hang for 30 seconds on some machines)."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "localhost", self.server_address[1]
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+
+def web_server(directory):
+    httpd = QuietHTTPServer(("127.0.0.1", 0), lambda *a, **k: QuietHandler(*a, directory=str(directory), **k))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    return httpd
+
+
 def test_http_through_a_tunnel(tmp_path):
     (tmp_path / "www").mkdir()
     (tmp_path / "www" / "reading.json").write_text('{"temperature": 21.5}')
-    handler = lambda *a, **k: http.server.SimpleHTTPRequestHandler(*a, directory=str(tmp_path / "www"), **k)
-    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    httpd.RequestHandlerClass.log_message = lambda *a: None
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    httpd = web_server(tmp_path / "www")
 
     async def main():
         rig = await Rig(tmp_path).start([f"http=127.0.0.1:{httpd.server_address[1]}"])
@@ -373,10 +391,10 @@ def test_mqtt_through_a_tunnel(tmp_path):
     """A real MQTT broker and the standard MQTT clients, unchanged, over a Hum tunnel."""
     broker, pub, sub = _mosquitto()
     port = free_port()
-    (tmp_path / "mosquitto.conf").write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n")
     log_file = open(tmp_path / "mosquitto.log", "w")
-    proc = subprocess.Popen([broker, "-v", "-c", str(tmp_path / "mosquitto.conf")], stdout=log_file,
-                            stderr=subprocess.STDOUT)
+    # No config file (some systems confine mosquitto to its own config directory): mosquitto 2
+    # then listens on loopback only and accepts anonymous clients.
+    proc = subprocess.Popen([broker, "-v", "-p", str(port)], stdout=log_file, stderr=subprocess.STDOUT)
 
     async def main():
         rig = await Rig(tmp_path).start([f"mqtt=127.0.0.1:{port}"])
@@ -448,11 +466,10 @@ def test_cli_tunnel(tmp_path):
     www = tmp_path / "www"
     www.mkdir()
     (www / "index.html").write_text("hello from behind Hum")
-    web, hum_port, local = free_port(), free_port(), free_port()
+    httpd = web_server(www)
+    web, hum_port, local = httpd.server_address[1], free_port(), free_port()
     procs = []
     try:
-        procs.append(subprocess.Popen([sys.executable, "-m", "http.server", str(web), "--bind", "127.0.0.1",
-                                       "--directory", str(www)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
         hum("target", "init", tmp_path / "t")
         procs.append(subprocess.Popen([sys.executable, "-m", "hum", "target", "serve", str(tmp_path / "t"), "--port",
                                        str(hum_port), "--forward", f"web=127.0.0.1:{web}"], env=env,
@@ -472,6 +489,7 @@ def test_cli_tunnel(tmp_path):
         for p in reversed(procs):
             p.terminate()
             p.wait(10)
+        httpd.shutdown()
     target_log, device_log = (tmp_path / "target.log").read_text(), (tmp_path / "device.log").read_text()
     assert "forwarding web -> 127.0.0.1" in target_log and "tunnel to web 127.0.0.1" in target_log
     assert f"Tunnel 127.0.0.1:{local} -> web" in device_log and "resumed" in device_log
