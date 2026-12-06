@@ -4,6 +4,7 @@ Each test starts its own swtpm processes: separate, fresh TPMs with their own st
 tests skip when swtpm isn't installed, unless HUM_REQUIRE_SWTPM=1 (as in CI), where a missing
 swtpm is a failure.
 """
+import json
 import os
 import shutil
 import socket
@@ -247,6 +248,31 @@ def test_change_of_owner_with_tpm_keys(swtpm, tmp_path):
     assert h["events"]["session"] == 1 and h["key_type"] == "p256"
     new.session(succ)
     assert new.record(succ).k == 1
+
+
+def test_tunnel_from_a_tpm_device_resumes_from_memory(swtpm, tmp_path):
+    """A long-running tunnel keeps a TPM device's Checkpoint Tokens in memory, so connections
+    after the first resume without the TPM signing."""
+    import asyncio
+    import hashlib
+    from test_tunnel import Rig, backend, digest_service, exchange
+    tpm = swtpm()
+
+    async def main():
+        svc, addr = await backend(digest_service)
+        rig = await Rig(tmp_path).start([addr], anchor="tpm", tpm=tpm.tcti)
+        port = await rig.listen()
+        signs = []
+        real_sign = rig.device.anchor.sign
+        rig.device.anchor.sign = lambda msg: signs.append(1) or real_sign(msg)
+        for i in range(4):
+            assert await exchange(port, b"reading %d" % i) == hashlib.sha256(b"reading %d" % i).digest()
+        await rig.stop()
+        svc.close()
+        return rig, signs
+    rig, signs = asyncio.run(main())
+    assert len(signs) == 1 and rig.kinds().count("resumed") == 3
+    assert "checkpoint" not in json.loads((rig.device.dir / "device.json").read_text())   # never on disk
 
 
 def test_cli_with_tpm_anchors(swtpm, tmp_path):

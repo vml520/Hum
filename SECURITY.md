@@ -2,7 +2,7 @@
 
 ## Status
 
-Hum v0.2 is a **pre-release reference implementation that has not been independently audited.** It is built only from standard cryptographic primitives (via the `cryptography` package) and is tested against the attacks listed below, but a new protocol needs outside review before anyone relies on it. Until v1.0 â€” which is gated on an independent audit and a formal model of the handshake â€” do not use Hum as the only protection for anything that matters.
+Hum v0.3 is a **pre-release reference implementation that has not been independently audited.** It is built only from standard cryptographic primitives (via the `cryptography` package) and is tested against the attacks listed below, but a new protocol needs outside review before anyone relies on it. Until v1.0 â€” which is gated on an independent audit and a formal model of the handshake â€” do not use Hum as the only protection for anything that matters.
 
 ## Reporting a vulnerability
 
@@ -19,7 +19,7 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 
 **Trusted:** the Target, its identity key (`target.key`, or the TPM holding `target.tpmkey`) and ledger key (`ledger.key`); the private delivery of each enrollment bundle to its device; the device's anchor while the device is running genuine software.
 
-## What Hum v0.2 provides (each covered by tests in `tests/`)
+## What Hum v0.3 provides (each covered by tests in `tests/`)
 
 - **Mutual authentication.** A device proves its enrolled key; the Target proves the key the device pinned at enrollment. Impostors on either side are refused.
 - **No man-in-the-middle, no replay.** Both parties sign a transcript that includes both fresh key shares and nonces.
@@ -32,9 +32,11 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **Resumption that weakens nothing else.** A Checkpoint Token from Sign-off lets the next connection skip the device's signature only. The Target still signs, the key exchange is fresh, the winding turns and is checked as usual, and the token is single-use, expires, and is revoked by any other session. A copy holding the token is caught as a fork.
 - **Secrets encrypted at rest** on the Target (winding states, enrollment tokens).
 - **Change of owner without carrying over secrets.** A device gets a brand-new key for its new owner; its old key signs once to link the two and is then destroyed. The previous owner's signed history certificate is accepted only for the identity the device proved it held.
+- **Only enrolled, active devices reach tunneled services.** Each tunnel connection is a full or resumed Hum session, logged and fork-checked like any other; a released, transferred or quarantined device is refused before any byte reaches the service.
+- **Application keys bound to a session.** Exporter outputs are the same at both ends, unknown to anyone else, independent for each label, context and length, and reveal nothing about the session's keys.
 - **Identity keys that can't be copied,** with the TPM 2.0 anchor: the key is generated inside the TPM as non-exportable, and a copy of the device's files can't sign anywhere else (tested against the swtpm software TPM).
 
-## Limitations (what v0.2 does not do)
+## Limitations (what v0.3 does not do)
 
 - **Software anchors can be copied.** With a key file, anyone who reads the device's storage holds its identity. Hum then *detects* the copy, but only once both copies have been used: a clone can authenticate until the original next connects (or, if the clone went first, until the clone's history is contradicted). The TPM 2.0 anchor stops copying outright; use it wherever a device has a TPM.
 - **The Target can't tell which copy is genuine** after a fork. It quarantines the identity; an operator decides.
@@ -51,11 +53,16 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **A Checkpoint Token is a bearer secret** until it is used or expires (24 hours by default). With a software anchor it is stored next to the key file, which exposes nothing new; with a TPM anchor it is held in memory only, so a TPM device resumes only within one running process.
 - **A history certificate is the previous owner's statement.** It proves what their Target recorded and committed to in its append-only log, not that they recorded everything. Get the previous owner's Target public key from them directly, not from the certificate.
 - **The log protects history only as far as signed heads travel.** Someone holding the Target's keys can rebuild a self-consistent ledger; what exposes it is a head an auditor saved earlier. Have something outside the Target collect heads regularly (`hum target head`, checked with `hum audit`).
+- **A tunnel is only as private as its endpoints.** On the device, any program that can connect to the tunnel's listening port uses the device's identity; keep it on loopback (the default) and keep untrusted software off the device. On the server, a service that is reachable other than through the Target bypasses Hum entirely; bind it to loopback or firewall it. Between the Target and the service, traffic is plain TCP unless you protect that hop.
+- **Tunnels carry TCP only,** and services on the device can't yet be reached from the server side (reverse tunnels are planned). Datagram protocols (CoAP, LwM2M, LoRaWAN) are not carried.
+- **Restoring the Target's ledger from a backup** puts it behind the devices' windings, so devices look like forks and are quarantined. A safe restore procedure is planned (v0.5); until then keep the ledger on durable, replicated storage rather than relying on restores.
+- **The Target's identity key can't yet be rotated.** Devices pin it at enrollment; rotation and recovery after compromise are planned (v0.5).
 - **Not yet implemented:** secure element anchors, attestation, TPM access on Windows.
 
 ## Operating a Target safely
 
-- Keep `target.key` and `ledger.key` readable only by the Target's user, and back them up together with `ledger.sqlite`. Without `ledger.key` the stored winding states can't be read and every device must enroll again.
+- Keep `target.key` and `ledger.key` readable only by the Target's user, and back them up together with `ledger.sqlite`. Without `ledger.key` the stored winding states can't be read and every device must enroll again. Restoring an *older* `ledger.sqlite` makes devices look like forks (see Limitations).
+- With tunnels, bind each service to loopback (or firewall it) so the only way in is through the Target, and use `--proxy-protocol` if the service should know which device is connecting.
 - Deliver each enrollment bundle privately, and only to the device it's for; issue a fresh one per device.
 - Run `hum target log --verify` regularly, and treat a `fork detected` event as a security incident: find the copy before releasing the identity.
 - Keep signed ledger heads somewhere the Target's operators can't edit, and check each new one against the last with `hum target head --since LAST.json` and `hum audit`.

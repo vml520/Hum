@@ -5,8 +5,17 @@ salted with the final transcript hash. Each direction has its own key and IV. Ev
 carries a sequence number that must be exactly the next one expected, so records can't be
 replayed, dropped or reordered unnoticed. Nonces are IV XOR sequence number (as in TLS 1.3),
 so a nonce is never reused under a key.
+
+Exporters. Session.export(label, context, length) gives the application keying material that
+both ends compute identically and nobody else can (the design of TLS 1.3 exporters, RFC 8446
+§7.5): for example a pre-shared key for TLS or DTLS, a key for encrypting stored data, or a
+value that binds an application token to this session. Different labels or contexts give
+independent outputs, and none of them reveals the session's own keys.
 """
 from __future__ import annotations
+
+import hashlib
+from typing import Union
 
 from .crypto import get_suite, hkdf, mac
 from .wire import Msg, ProtocolError, decode, encode
@@ -20,7 +29,25 @@ def derive_keys(z: bytes, w_new: bytes, transcript_hash: bytes) -> dict:
     return {"s2t_key": okm[0:32], "t2s_key": okm[32:64], "s2t_iv": okm[64:76], "t2s_iv": okm[76:88],
             # Never used for encryption: the root of any Checkpoint Token issued at Sign-off.
             "resumption_master": hkdf(z + w_new, transcript_hash, b"resumption master"),
+            # Never used for encryption either: the root of Session.export().
+            "exporter_master": hkdf(z + w_new, transcript_hash, b"exporter master"),
             "binding": transcript_hash}
+
+
+MAX_EXPORT = 255 * 32          # the most HKDF-SHA256 can expand
+
+
+def export_key(exporter_master: bytes, label: Union[str, bytes], context: bytes = b"", length: int = 32) -> bytes:
+    """Keying material for the application (see Session.export)."""
+    if isinstance(label, str):
+        label = label.encode()
+    if not 1 <= len(label) <= 255:
+        raise ValueError("an exporter label must be 1 to 255 bytes")
+    if not 1 <= length <= MAX_EXPORT:
+        raise ValueError(f"an exporter can give 1 to {MAX_EXPORT} bytes")
+    secret = hkdf(exporter_master, b"", b"exporter " + label)
+    info = b"exporter output " + length.to_bytes(2, "big") + hashlib.sha256(bytes(context)).digest()
+    return hkdf(secret, b"", info, length)
 
 
 # ------------------------------------------------------------------ Sign-off and resumption
@@ -49,10 +76,17 @@ class Session:
         self.suite = suite_id
         self.binding = keys["binding"]                      # final handshake transcript hash
         self.resumption_master = keys["resumption_master"]
+        self._exporter_master = keys["exporter_master"]
         self.resumed = False          # opened from a Checkpoint Token instead of a signature
         self._send_seq = 0
         self._recv_seq = 0
         self.closed = False
+
+    def export(self, label: Union[str, bytes], context: bytes = b"", length: int = 32) -> bytes:
+        """Keying material for the application, identical at both ends of this session and
+        unknown to anyone else. Use a label naming your purpose (e.g. "myapp mqtt psk"), and
+        context for anything it should be bound to. 1 to 8160 bytes."""
+        return export_key(self._exporter_master, label, context, length)
 
     @staticmethod
     def _nonce(iv: bytes, seq: int) -> bytes:

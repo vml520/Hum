@@ -1,5 +1,5 @@
 # HUM SECURITY PROTOCOL
-## Technical Specification — v0.2.0
+## Technical Specification — v0.3.0
 
 **Document Classification:** Public Architecture Brief
 **Status:** Pre-release · reference implementation · not yet independently audited
@@ -67,7 +67,8 @@ To authenticate, a device proves both: a **signature** with its identity key, an
 - **State:** SQLite ledger with secrets encrypted at rest; an event log that is both hash-chained and a Merkle tree with Target-signed heads (§5.11).
 
 ### 4.3 The Transport
-- **v0.1:** TCP with length-prefixed frames. The handshake is transport-independent ("sans-IO"), so UDP, serial links, message queues or a TLS tunnel can carry it.
+- **v0.1:** TCP with length-prefixed frames. The handshake is transport-independent ("sans-IO"), so any link that delivers messages in order (serial links, message queues, a TLS connection) can carry it.
+- **v0.3:** tunnels carry any TCP protocol (MQTT, HTTP, Modbus/TCP ...) over Hum sessions, unchanged (§5.14), and exporters give applications keys bound to a session (§5.13), e.g. a pre-shared key for standard TLS or DTLS. Records must arrive in order, so datagram transports (UDP, CoAP, LoRa) are not carried directly; see §12.
 
 ---
 
@@ -120,7 +121,7 @@ Every message is `"HUM" ‖ version (1) ‖ type (1) ‖ fields`, with a fixed f
 | 11 | CHECKPOINT (Checkpoint Token, sent inside the session) | ticket (16), k (u64), expires (u64, Unix seconds), sig |
 | 12 | SUCCESSION_PROOF (in place of ENROLL_PROOF) | sig, mac (32), prev_key_type (u8), prev_pub, prev_sig |
 
-Inside the encrypted channel each record's plaintext starts with a type byte: 0 data, 1 close, 2 Sign-off request (device → Target), 3 checkpoint (Target → device).
+Inside the encrypted channel each record's plaintext starts with a type byte: 0 data, 1 close, 2 Sign-off request (device → Target), 3 checkpoint (Target → device), 4 end of data (a half-close: the sender will send no more data; the other direction stays open), 5 open (the service a tunnel session is for, as UTF-8; §5.14).
 
 PROOF flag bit 0 = **RETRY**: "my last attempt from this winding state was never acknowledged."
 
@@ -137,6 +138,8 @@ keys, IVs  = HKDF(salt = TH4, ikm = Z ‖ w_new, "session keys", 88 bytes)
 rms        = HKDF(salt = TH4, ikm = Z ‖ w_new, "resumption master")          (every session; never used to encrypt)
 cs         = HKDF(salt = ticket, ikm = rms, "checkpoint secret")              (Sign-off)
 binder     = HMAC(HKDF(cs, "resumption binder"), TH_bind)                     (resumption)
+ems        = HKDF(salt = TH4, ikm = Z ‖ w_new, "exporter master")            (every session; never used to encrypt)
+export     = HKDF(HKDF(ems, "exporter " ‖ label), "exporter output " ‖ u16 L ‖ SHA-256(context), L)
 ```
 `TH3` is the transcript after the proof, `TH4` after the acknowledgment. Every HKDF `info` is prefixed with `hum/1`. The checkpoint secret `cs` is derived independently at both ends and never sent. In RESUME_PROOF, as in PROOF, the winding MAC is computed first and the binder (`TH_bind`) covers it.
 
@@ -250,6 +253,22 @@ What a history certificate proves: that the previous owner's Target recorded thi
 
 ---
 
+### 5.13 Exporters
+`Session.export(label, context, length)` (and `Channel.export`) gives the application keying material that both ends of a session compute identically and nobody else can, following the design of TLS 1.3 exporters (RFC 8446 §7.5). The label (1–255 bytes) names the purpose, the context binds the output to anything else, and the length (1–8,160 bytes) is part of the derivation, so outputs for different labels, contexts or lengths are independent, and none reveals the session's own keys. Resumed sessions export too.
+
+Uses: a pre-shared key for standard TLS or DTLS (the device and the server then use an unmodified TLS stack), a key for data at rest, or a value that binds an application token to this authenticated session.
+
+### 5.14 Tunnels
+A tunnel carries a TCP connection over a Hum session, the way stunnel carries one over TLS; neither the client nor the server changes.
+
+- **Device side** (`hum source tunnel DIR [HOST:]PORT[=NAME]`): listens on local ports, loopback by default. Each accepted connection opens its own Hum session (resumed from a Checkpoint Token when the device holds one), sends an *open* record naming the service, then copies bytes both ways. When both directions have ended it signs off, so the next connection resumes. One process takes handshakes one at a time and keeps tokens between connections (in memory for TPM devices); a connection that arrives while another is signing off waits for it briefly (up to 0.5 s) so it can resume.
+- **Target side** (`hum target serve DIR --forward [NAME=]HOST:PORT`): an authenticated session whose first record is *open* is connected to the named TCP service (a forward without a name is the default); an unknown name, or any other first record, closes the session. With `--proxy-protocol` the Target first sends a PROXY protocol v2 header (the HAProxy standard): the device's network address and port, the Target's, and the device ID in hex in the `PP2_TYPE_UNIQUE_ID` (0x05) field.
+- **Ending:** an end-of-TCP-data becomes an *end of data* record and is passed on as a half-close (`shutdown(SHUT_WR)`). Once one direction has ended, the other may stay silent for at most the close timeout (30 s) before the connection is closed. A connection with no traffic in either direction for the idle timeout (default 600 s; 0 for never) is closed. An error on either side closes both.
+
+Only enrolled, active devices reach a service, each tunnel connection is a session in the ledger, and clones are caught as for any session. Two limits follow from the design: any program that can reach the device's listening port uses the device's identity, and the service must be reachable only through the Target, or the tunnel can be bypassed.
+
+---
+
 ## 6. SECURITY PROPERTIES
 
 "Tested" means the reference implementation has an automated test that attacks it (`tests/`).
@@ -296,12 +315,14 @@ See `SECURITY.md` for the full threat model and limitations.
 | Component | Status |
 |---|---|
 | `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
-| `hum` CLI — `target init / token / serve / devices / log / release / head / prove`, `source enroll / send / status`, `audit` | **v0.1–v0.2** |
+| `hum` CLI — `target init / token / serve / devices / log / release / head / prove / transfer / import-history`, `source enroll / send / tunnel / status`, `audit` | **v0.1–v0.3** |
 | Sign-off with Checkpoint Tokens and resumption | **v0.2** |
 | Merkle ledger with signed heads, inclusion and consistency proofs, offline audit | **v0.2** |
-| Change of owner: history certificates and succession proofs (`target transfer`, `target import-history`, `source enroll --replaces`); key rotation | **main (after v0.2.0)** |
+| Change of owner: history certificates and succession proofs (`target transfer`, `target import-history`, `source enroll --replaces`); key rotation | **v0.3** |
+| Tunnels for TCP protocols (MQTT, HTTP, Modbus/TCP ...), named services, PROXY protocol v2 (tested with mosquitto and HTTP) | **v0.3** |
+| Exporters: application keys bound to a session (e.g. a TLS/DTLS pre-shared key) | **v0.3** |
 | TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
-| Secure element anchors (e.g. ATECC608, SE050) | planned v0.3 |
+| Secure element anchors (e.g. ATECC608, SE050) | planned |
 | Rust crate, C FFI for embedded | planned |
 | Target daemon API (REST/gRPC), Prometheus metrics | planned |
 | `hum-sentinel` dashboard: fleet view, fork and drift alerts, log export | planned |
@@ -346,10 +367,20 @@ Resumption removes exactly one thing, the device's signature, so it matters in p
 ## 12. ROADMAP
 
 **v0.1** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
-**v0.2 (current)** — TPM 2.0 anchor; Sign-off with Checkpoint Tokens and resumption; Merkle ledger with signed heads and offline audit
-**v0.3** — Change of owner with history certificates (done, on main); device attestation (TPM quotes); secure element anchors; Rust SDK
-**v0.4** — Target daemon API, metrics, Sentinel dashboard
-**v1.0** — Independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen
+**v0.2** — TPM 2.0 anchor; Sign-off with Checkpoint Tokens and resumption; Merkle ledger with signed heads and offline audit
+**v0.3 (current)** — Change of owner with history certificates; tunnels for TCP protocols (MQTT, HTTP, Modbus/TCP) with named services and PROXY protocol v2; exporters
+
+Planned, in order:
+
+**v0.4 — Releases and project basics.** Published on PyPI through an automated, signed release (trusted publishing, build provenance); a CHANGELOG and a compatibility policy for the wire format; published test vectors so other implementations can check themselves; fuzzing of the message decoder; linting and type checking in CI, with type hints shipped for library users; dependency scanning; CONTRIBUTING, a code of conduct and an API reference.
+
+**v0.5 — Operating a Target.** Backup and restore of the ledger that doesn't turn every device into an apparent fork (a restored ledger is behind the devices' windings); Target key rotation and recovery after compromise; high availability beyond one SQLite file; structured logging, metrics and a health check; a config file, a systemd unit and a container image; key update within long sessions.
+
+**v0.6 — Devices and constrained networks.** A Rust device implementation with a C interface for microcontrollers; Hum identity paired with the standards for datagram links (EDHOC/OSCORE or DTLS for UDP, CoAP, LwM2M, LoRaWAN), with Hum providing identity, history and change of owner; reverse tunnels for services on the device (e.g. a Modbus server reached from a central master); per-device permissions for tunnel services; device attestation (TPM quotes); secure element anchors (e.g. ATECC608, SE050).
+
+**v0.7 — Fleet tools.** A Target daemon API (REST/gRPC) and the Sentinel dashboard: fleet view, fork and drift alerts, log export.
+
+**v1.0** — An independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen.
 
 ---
 

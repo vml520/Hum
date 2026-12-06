@@ -4,7 +4,7 @@
 
 Hum lets unattended devices — sensors, gateways, edge nodes, autonomous agents — prove who they are to a server (a *Target*) and talk to it securely, without running a certificate authority. Every device has a key that stays in its anchor (a key file, or a TPM 2.0 chip that never lets it out), and every authentication extends a cryptographic history, the **winding**. If a device's identity is ever copied, the copy and the original end up with two different histories, and Hum detects it.
 
-> **Status: v0.2, pre-release, not yet independently audited.** The protocol uses only standard primitives and is tested against the attacks listed in [SECURITY.md](SECURITY.md), but a new protocol needs outside review before it protects anything important. Production use is gated on v1.0 (audit + formal model).
+> **Status: v0.3, pre-release, not yet independently audited.** The protocol uses only standard primitives and is tested against the attacks listed in [SECURITY.md](SECURITY.md), but a new protocol needs outside review before it protects anything important. Production use is gated on v1.0 (audit + formal model).
 
 ## What it does
 
@@ -15,6 +15,7 @@ Hum lets unattended devices — sensors, gateways, edge nodes, autonomous agents
 - **Survives the real world.** Lost acknowledgments, power loss mid-handshake and crashes recover without opening a path for clones.
 - **Sign-off and fast resumption.** A device can end a session with a signed Checkpoint Token and resume next time without signing, which helps devices whose hardware signs slowly.
 - **Change of owner.** A device that changes hands gets a brand-new key, while its old key vouches for it once, so the new owner can verify its history from the previous owner.
+- **Works with the protocols you already use.** Tunnels carry MQTT, HTTP, Modbus/TCP or any TCP protocol over Hum with no change to clients or servers, and exporters give applications keys bound to a session (for example a pre-shared key for standard TLS).
 - **An auditable ledger** of every enrollment, session, sign-off, refusal and fork: a hash chain and a Merkle tree with Target-signed heads, so outsiders can verify that history was only ever appended to.
 
 The full protocol is in [SPEC.md](SPEC.md).
@@ -130,6 +131,26 @@ hum target devices ./target            # shows what it replaces: sessions, forks
 
 The certificate is accepted only for the identity the device proved it held, and only if it is in the previous owner's signed log. The same `--replaces` with the same Target rotates a device's key; the old identity is released automatically.
 
+## Tunnels: MQTT, HTTP, Modbus over Hum
+
+A tunnel carries any TCP protocol over Hum, the way stunnel carries one over TLS. The client and the server stay exactly as they are; only enrolled, active devices get through, and every connection is in the ledger.
+
+```sh
+# On the server, next to your MQTT broker and web service (both listening on 127.0.0.1 only)
+hum target serve ./target --host 0.0.0.0 --forward mqtt=127.0.0.1:1883 --forward http=127.0.0.1:8080
+
+# On the device
+hum source tunnel ./device 1883=mqtt 8080=http
+
+# Apps on the device now talk to localhost, unchanged
+mosquitto_pub -h 127.0.0.1 -p 1883 -t sensors/temp -m 21.5
+curl http://127.0.0.1:8080/
+```
+
+Each connection is its own Hum session; after the first, connections resume from a Checkpoint Token, so the device doesn't sign again. Add `--proxy-protocol` on the server to tell each service which device is connecting: a standard PROXY protocol v2 header (read by HAProxy, nginx, Envoy and others) carries the device's address and its device ID. Two rules: keep services reachable only through the Target, and keep the device's tunnel on loopback (the default), since any program that can reach it uses the device's identity.
+
+Tunnels need a TCP-style connection. For UDP-based protocols (CoAP, LwM2M, LoRaWAN), the plan is to pair Hum's identity with the standards built for them (EDHOC/OSCORE or DTLS); see the [roadmap](SPEC.md#12-roadmap).
+
 ## Use it from Python
 
 ```python
@@ -151,12 +172,15 @@ async def main():
     channel = await connect(device)                   # a new session each time
     await channel.send(b"hello")
     print(await channel.recv())
+    psk = channel.export("myapp tls psk")             # 32 bytes, the same at both ends, unique to this session
     await channel.sign_off()                          # or close(); sign_off lets the next connect resume
 
 asyncio.run(main())
 ```
 
-The handshake itself is transport-independent: `Target.handshake()` and `Device.session_handshake()` turn bytes into bytes, so Hum can run over UDP, serial links or message queues as well as the included TCP transport.
+Tunnels from Python: `serve_tunnels(target, ["mqtt=127.0.0.1:1883"])` on the server, and `Tunnel(device)` with `await tunnel.listen("127.0.0.1", 1883, "mqtt")` on the device. For your own protocol on top of sessions, `serve_channels(target, on_channel)` hands you each authenticated `Channel`.
+
+The handshake itself is transport-independent: `Target.handshake()` and `Device.session_handshake()` turn bytes into bytes, so Hum can run over any link that delivers messages in order (serial links, message queues) as well as the included TCP transport.
 
 ## Using Hum in a product
 
@@ -169,7 +193,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does).
+The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
 
 ```
 hum/
@@ -182,8 +206,9 @@ hum/
   source.py    the device side
   ledger.py    devices, tokens, checkpoints, event log: hash chain + Merkle tree (SQLite)
   merkle.py    Merkle tree, proofs and signed heads (RFC 9162 construction)
-  session.py   encrypted records, checkpoint secrets
+  session.py   encrypted records, checkpoint secrets, exporters
   net.py       TCP transport (asyncio)
+  tunnel.py    TCP protocols carried over Hum (device and Target sides)
   cli.py       the `hum` command
 tests/         attack and integration tests
 examples/      demo.py
@@ -191,7 +216,14 @@ examples/      demo.py
 
 ## Roadmap
 
-v0.2 (current) TPM 2.0 anchor, Sign-off with Checkpoint Tokens, signed Merkle ledger · v0.3 attestation, secure elements, Rust SDK · v0.4 daemon API, metrics, Sentinel dashboard · v1.0 independent audit and formal model. Details in [SPEC.md](SPEC.md#12-roadmap).
+- **v0.3 (current):** change of owner, tunnels for TCP protocols, exporters
+- **v0.4:** releases and project basics: PyPI with signed releases, changelog and compatibility policy, test vectors, fuzzing, type checking
+- **v0.5:** operating a Target: safe backup and restore, Target key rotation, high availability, logging and metrics, packaging for servers
+- **v0.6:** devices and constrained networks: Rust/C implementation, UDP/CoAP/LoRa via EDHOC/OSCORE or DTLS, reverse tunnels, attestation, secure elements
+- **v0.7:** fleet tools: daemon API and the Sentinel dashboard
+- **v1.0:** independent audit and formal model; wire format frozen
+
+Details in [SPEC.md](SPEC.md#12-roadmap).
 
 ## License
 

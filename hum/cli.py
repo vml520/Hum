@@ -2,7 +2,9 @@
 
     hum target init DIR [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
     hum target token DIR --address HOST:PORT [--suite x25519|p256|pq] [--hours 24] [--label TEXT]
-    hum target serve DIR [--host 127.0.0.1] [--port 7300]
+    hum target serve DIR [--host 127.0.0.1] [--port 7300]              an echo service, or with
+                         [--forward [NAME=]HOST:PORT ...] [--proxy-protocol] [--idle-timeout S]
+                                                     tunnels to TCP services (MQTT, HTTP, Modbus ...)
     hum target devices DIR
     hum target log DIR [--device ID] [--verify]
     hum target release DIR DEVICE_ID
@@ -14,6 +16,8 @@
     hum source enroll DIR BUNDLE [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
                                  [--replaces OLD_DIR]   new owner: new key, linked to the old one
     hum source send DIR MESSAGE... [--full]
+    hum source tunnel DIR [HOST:]PORT[=NAME] ... [--idle-timeout S]
+                                                     local ports carried to the Target's services
     hum source status DIR
 
     hum tpm check [--tpm TCTI]
@@ -28,6 +32,7 @@ import argparse
 import asyncio
 import base64
 import json
+import logging
 import sys
 import time
 
@@ -73,16 +78,31 @@ def target_token(a):
           "\ngive it to the device privately, then run on the device:  hum source enroll DIR BUNDLE", file=sys.stderr)
 
 
+def _log_to_stdout():
+    logging.basicConfig(stream=sys.stdout, level=logging.INFO, format="%(asctime)s  %(message)s",
+                        datefmt="%Y-%m-%d %H:%M:%S")
+
+
 def target_serve(a):
     t = Target.open(a.dir)
 
     async def echo(device_id, data):
-        print(f"{_when(time.time())}  {device_id[:12]}…  {data[:200]!r}")
+        print(f"{_when(time.time())}  {device_id[:12]}…  {data[:200]!r}", flush=True)
         return b"received: " + data
 
     async def main():
-        server = await serve(t, echo, a.host, a.port)
-        print(f"Hum Target listening on {a.host}:{a.port} (Ctrl+C to stop)")
+        if a.forward:
+            from .tunnel import parse_forwards, serve_tunnels
+            forwards = parse_forwards(a.forward)
+            _log_to_stdout()
+            server = await serve_tunnels(t, forwards, a.host, a.port, proxy_protocol=a.proxy_protocol,
+                                         idle_timeout=a.idle_timeout)
+            routes = ", ".join(f"{name or '(default)'} -> {h}:{p}" for name, (h, p) in forwards.items())
+            print(f"Hum Target listening on {a.host}:{a.port}, forwarding {routes}"
+                  f"{' with PROXY protocol v2' if a.proxy_protocol else ''} (Ctrl+C to stop)", flush=True)
+        else:
+            server = await serve(t, echo, a.host, a.port)
+            print(f"Hum Target listening on {a.host}:{a.port} (Ctrl+C to stop)", flush=True)
         async with server:
             await server.serve_forever()
 
@@ -268,6 +288,32 @@ def source_send(a):
     print(f"winding {ch.winding_count}{how}: {reply.decode(errors='replace') if reply is not None else '(no reply)'}")
 
 
+def source_tunnel(a):
+    from .tunnel import Tunnel, parse_listens
+    dev = Device.load(a.dir)
+    listens = parse_listens(a.listen)
+    _log_to_stdout()
+
+    async def main():
+        tunnel = Tunnel(dev, idle_timeout=a.idle_timeout)
+        for host, port, name in listens:
+            got = await tunnel.listen(host, port, name)
+            print(f"Tunnel {host}:{got} -> {name or '(default service)'} at {dev.state['target']['address']}",
+                  flush=True)
+        if any(host not in ("127.0.0.1", "::1", "localhost") for host, _, _ in listens):
+            print("Warning: listening beyond loopback; anyone who can reach it uses this device's identity.",
+                  file=sys.stderr)
+        try:
+            await tunnel.serve_forever()
+        finally:
+            await tunnel.close()
+
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass
+
+
 def source_status(a):
     print(json.dumps(Device.load(a.dir).describe(), indent=2))
 
@@ -306,8 +352,14 @@ def main(argv=None):
     c.add_argument("dir"); c.add_argument("--address", required=True, help="HOST:PORT devices will connect to")
     c.add_argument("--suite", choices=SUITE_ALIASES, default="x25519"); c.add_argument("--hours", type=float, default=24)
     c.add_argument("--label", default=""); c.set_defaults(fn=target_token)
-    c = t.add_parser("serve", help="accept devices (echo service)")
+    c = t.add_parser("serve", help="accept devices: an echo service, or tunnels to TCP services with --forward")
     c.add_argument("dir"); c.add_argument("--host", default="127.0.0.1"); c.add_argument("--port", type=int, default=7300)
+    c.add_argument("--forward", action="append", metavar="[NAME=]HOST:PORT",
+                   help="carry device tunnels to this TCP service (repeat for several named services)")
+    c.add_argument("--proxy-protocol", action="store_true",
+                   help="tell each service the device's address and ID with a PROXY protocol v2 header")
+    c.add_argument("--idle-timeout", type=float, default=600, metavar="S",
+                   help="close a tunnel after S seconds without traffic (0: never; default 600)")
     c.set_defaults(fn=target_serve)
     c = t.add_parser("devices", help="list enrolled devices"); c.add_argument("dir"); c.set_defaults(fn=target_devices)
     c = t.add_parser("log", help="show or verify the event log")
@@ -337,6 +389,13 @@ def main(argv=None):
     c.add_argument("dir"); c.add_argument("message", nargs="+")
     c.add_argument("--full", action="store_true", help="authenticate in full: don't resume, don't sign off")
     c.set_defaults(fn=source_send)
+    c = s.add_parser("tunnel", help="carry local TCP ports to services at the Target")
+    c.add_argument("dir"); c.add_argument("listen", nargs="+", metavar="[HOST:]PORT[=NAME]",
+                                          help="local port to accept on (loopback unless a host is given), "
+                                               "and the Target's service name for it")
+    c.add_argument("--idle-timeout", type=float, default=600, metavar="S",
+                   help="close a tunnel after S seconds without traffic (0: never; default 600)")
+    c.set_defaults(fn=source_tunnel)
     c = s.add_parser("status", help="show this device"); c.add_argument("dir"); c.set_defaults(fn=source_status)
 
     s = sub.add_parser("tpm", help="check a TPM 2.0 for use as an anchor").add_subparsers(dest="cmd", required=True)
