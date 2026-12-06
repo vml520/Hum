@@ -54,6 +54,16 @@ class World:
     def session(self, dev, peer="10.0.0.1", **hooks):
         return run(dev.session_handshake(), self.target.handshake(peer), **hooks)
 
+    def sign_off(self, dev, sessions):
+        """Sign-off at the end of a session: the Target issues a Checkpoint Token and the device
+        keeps it. Returns the device's checkpoint, or None if the Target issued none."""
+        device_session, target_session = sessions
+        msg = self.target.checkpoint(target_session)
+        return dev.accept_checkpoint(device_session, msg) if msg else None
+
+    def resume(self, dev, peer="10.0.0.1", **hooks):
+        return run(dev.resume_handshake(), self.target.handshake(peer), **hooks)
+
     def clone(self, dev, name):
         shutil.copytree(dev.dir, self.tmp / name)
         return Device.load(self.tmp / name)

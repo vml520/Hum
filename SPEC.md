@@ -1,5 +1,5 @@
 # HUM SECURITY PROTOCOL
-## Technical Specification — v0.1.0
+## Technical Specification — v0.2.0
 
 **Document Classification:** Public Architecture Brief
 **Status:** Pre-release · reference implementation · not yet independently audited
@@ -59,12 +59,12 @@ To authenticate, a device proves both: a **signature** with its identity key, an
 - **Form:** a headless device, VM or service.
 - **Anchor:** a software anchor (key file), or a TPM 2.0 anchor (v0.2): the key is generated inside the TPM and never leaves it (§5.10). Secure elements plug into the same interface (v0.3).
 - **Role:** holds its identity key and winding state; proves itself to the Target.
-- **Language:** Python reference implementation (v0.1); Rust crate and C bindings planned.
+- **Language:** Python reference implementation; Rust crate and C bindings planned.
 
 ### 4.2 The Target (Disembodied Oracle)
 - **Form:** a long-running process (v0.1); serverless and managed-database deployments later.
 - **Role:** issues one-time enrollment tokens, verifies Sources, keeps the ledger, opens sessions.
-- **State:** SQLite ledger with secrets encrypted at rest and a hash-chained event log.
+- **State:** SQLite ledger with secrets encrypted at rest; an event log that is both hash-chained and a Merkle tree with Target-signed heads (§5.11).
 
 ### 4.3 The Transport
 - **v0.1:** TCP with length-prefixed frames. The handshake is transport-independent ("sans-IO"), so UDP, serial links, message queues or a TLS tunnel can carry it.
@@ -98,7 +98,8 @@ Fixed per device at enrollment and never negotiated afterwards, so there is noth
 | Winding advance | HKDF-SHA-256 (RFC 5869) |
 | Session keys | HKDF-SHA-256 over `Z ‖ w(k+1)`, salted with the final transcript hash |
 | Session encryption | AEAD per suite; nonce = IV ⊕ sequence number |
-| Ledger integrity | SHA-256 hash chain over all events (Merkle tree with signed heads planned) |
+| Resumption | HKDF-SHA-256 checkpoint secret; HMAC-SHA-256 binder in place of the device signature |
+| Ledger integrity | SHA-256 hash chain over all events, and a Merkle tree (RFC 9162) with Target-signed heads |
 | Secrets at rest (Target) | ChaCha20-Poly1305 under a ledger key kept outside the database |
 
 ### 5.4 Wire Format
@@ -114,6 +115,11 @@ Every message is `"HUM" ‖ version (1) ‖ type (1) ‖ fields`, with a fixed f
 | 6 | ACK (State Acknowledgment) | k (u64), sig |
 | 7 | REJECT | code: 1 = try later (rate limited), 2 = denied — deliberately uninformative |
 | 8 | RECORD | seq (u64), data (AEAD ciphertext) |
+| 9 | RESUME | suite, device_id (16), ticket (16), eph, nonce (32) |
+| 10 | RESUME_PROOF | k (u64), flags (u8), binder (32), mac (32) |
+| 11 | CHECKPOINT (Checkpoint Token, sent inside the session) | ticket (16), k (u64), expires (u64, Unix seconds), sig |
+
+Inside the encrypted channel each record's plaintext starts with a type byte: 0 data, 1 close, 2 Sign-off request (device → Target), 3 checkpoint (Target → device).
 
 PROOF flag bit 0 = **RETRY**: "my last attempt from this winding state was never acknowledged."
 
@@ -127,8 +133,11 @@ mac        = HMAC(HKDF(w(k), "winding proof"), TH_mac)
 w(0)       = HKDF(salt = token, ikm = Z, "enrollment winding" ‖ TH3)           (enrollment)
 w(k+1)     = HKDF(salt = w(k),  ikm = Z, "winding advance" ‖ TH3)              (session)
 keys, IVs  = HKDF(salt = TH4, ikm = Z ‖ w_new, "session keys", 88 bytes)
+rms        = HKDF(salt = TH4, ikm = Z ‖ w_new, "resumption master")          (every session; never used to encrypt)
+cs         = HKDF(salt = ticket, ikm = rms, "checkpoint secret")              (Sign-off)
+binder     = HMAC(HKDF(cs, "resumption binder"), TH_bind)                     (resumption)
 ```
-`TH3` is the transcript after the proof, `TH4` after the acknowledgment. Every HKDF `info` is prefixed with `hum/1`.
+`TH3` is the transcript after the proof, `TH4` after the acknowledgment. Every HKDF `info` is prefixed with `hum/1`. The checkpoint secret `cs` is derived independently at both ends and never sent. In RESUME_PROOF, as in PROOF, the winding MAC is computed first and the binder (`TH_bind`) covers it.
 
 ### 5.7 Protocol Flow
 ```
@@ -160,9 +169,23 @@ keys, IVs  = HKDF(salt = TH4, ikm = Z ‖ w_new, "session keys", 88 bytes)
 └─────────────────────────────────────────────────────────────┘
                               ↓
 ┌─────────────────────────────────────────────────────────────┐
-│ SIGN-OFF (planned, v0.2)                                    │
-│  Target-signed Checkpoint Token; fast resumption for        │
-│  devices whose hardware signs slowly                        │
+│ SIGN-OFF (optional, at the end of a session)                │
+│  1. Source → Target (encrypted): Sign-off request           │
+│  2. Target: stores the checkpoint secret (one per device),  │
+│     logs "signed off"; the device shows as suspended        │
+│  3. Target → Source (encrypted): CHECKPOINT (ticket, k,     │
+│     expiry), signed by the Target over the session's TH4    │
+└─────────────────────────────────────────────────────────────┘
+                              ↓
+┌─────────────────────────────────────────────────────────────┐
+│ RESUMPTION (instead of a SESSION, while the token is valid) │
+│  1. Source → Target: RESUME (device ID, ticket, key share,  │
+│     nonce)                                                  │
+│  2. Target → Source: CHALLENGE, signed by the Target        │
+│  3. Source → Target: RESUME_PROOF (k, flags, binder,        │
+│     winding MAC) — no device signature                      │
+│  4. Target → Source: State Acknowledgment (k+1, signed).    │
+│     The token is used up; the winding turns as usual        │
 └─────────────────────────────────────────────────────────────┘
 ```
 
@@ -170,7 +193,8 @@ keys, IVs  = HKDF(salt = TH4, ikm = Z ‖ w_new, "session keys", 88 bytes)
 1. Pin the Target's public key from the bundle; refuse any CHALLENGE or ACK it didn't sign.
 2. Before sending a PROOF, save that an attempt is pending; send RETRY if one already was.
 3. Save the new winding (and clear "pending") only after a valid signed ACK, atomically, before using the session.
-4. Run one handshake at a time (a lock on the device directory); overlapping handshakes would race to save the winding.
+4. Run one handshake at a time (a lock on the device directory), and re-read the saved state under that lock before starting: overlapping handshakes, or a second process acting on a stale copy of the winding, would make the genuine device look like a fork.
+5. Keep a Checkpoint Token only where the identity key is no better protected: beside the key file with a software anchor, in memory only with a TPM anchor (on disk it would let a copy of the files authenticate without the TPM). Drop it after any new winding state is saved, and when the Target declines it; then authenticate in full.
 
 ### 5.9 Target Winding Rules
 The ledger keeps each device's current winding `(k, w)` and the previous one. A PROOF is checked only after its signature verifies against the enrolled key.
@@ -184,6 +208,8 @@ The ledger keeps each device's current winding `(k, w)` and the previous one. A 
 | invalid signature | refused (counted for rate limiting); never a fork, so nobody can get a device quarantined without its key |
 
 A fork quarantines the identity: both copies are refused until an operator releases it and the device enrolls again with a new token. The Target can tell that a copy exists, not which device is genuine.
+
+**Resumption.** RESUME is answered only if the device is active, its one stored checkpoint has that ticket, has not expired (24 h by default), and was issued at the device's current winding count; otherwise it is refused, and the device falls back to a full session. In RESUME_PROOF the binder is checked first: an invalid binder is refused (counted for rate limiting), never a fork. With a valid binder only the current `k` with a valid winding MAC is accepted, because a checkpoint holder with any other history is a copy: a **fork**. Accepting uses up the checkpoint. Any other session, a fork, a release or a re-enrollment also deletes it.
 
 ### 5.10 Anchors
 An anchor holds an identity key and signs on request; nothing else in Hum ever sees the private key. Devices and Targets can use either kind.
@@ -200,6 +226,16 @@ An anchor holds an identity key and signs on request; nothing else in Hum ever s
 - **Interface.** A small command client (`hum/tpm.py`, standard library only) sends TPM 2.0 commands through the Linux kernel's resource manager (`/dev/tpmrm0`), or to the swtpm software TPM over TCP or a Unix socket. No secret crosses the interface (empty authorization, signing only), so commands use a password session without parameter encryption.
 - **Limits.** The Target can't yet verify that a device's key really is in a TPM: that needs attestation (v0.3). Clearing the TPM destroys its owner hierarchy seed and with it the identity, so the device must enroll again. swtpm keeps its state in a file, so a copied swtpm state copies the "TPM": it is for testing only.
 
+### 5.11 Ledger: Merkle Tree and Signed Heads
+Every ledger event is a leaf of a Merkle tree built exactly as in Certificate Transparency (RFC 9162 §2.1): leaf hash `SHA-256(0x00 ‖ leaf)`, node hash `SHA-256(0x01 ‖ left ‖ right)`, where a leaf is `"hum/1 event " ‖ JSON[seq, time, device, kind, detail]`. The tests check the construction against CT's reference vectors.
+
+- **Signed heads.** `hum target head` signs `sig_input("ledger head", size ‖ timestamp ‖ root)` with the Target's identity key, the same key every device has pinned.
+- **Inclusion proofs** (`hum target prove DIR SEQ`) show that one event is in the log under a signed head, in log₂(n) hashes.
+- **Consistency proofs** (`hum target head --since OLD.json`) show that the current log extends an earlier head: nothing was edited, reordered or removed.
+- **Auditing** (`hum audit FILE --key TARGET_KEY [--previous OLD.json]`) checks heads and proofs with nothing but the Target's public key.
+
+The hash chain and Merkle tree make the ledger self-checking (`hum target log --verify`). Signed heads kept *outside* the Target are what make history unchangeable: whoever holds the Target's keys could rebuild a consistent ledger, but not one that extends a head an auditor already holds.
+
 ---
 
 ## 6. SECURITY PROPERTIES
@@ -215,14 +251,16 @@ An anchor holds an identity key and signs on request; nothing else in Hum ever s
 | **Impostor Target** | Pinned Target key; the device proves nothing to an unsigned challenge | Tested |
 | **Impostor device** | Signature by the enrolled key; device ID = hash of the key | Tested |
 | **State desync** | One-step recovery with the signed RETRY flag | Tested: lost ACKs, repeated loss, crash before saving |
-| **Rollback** | Signed State Acknowledgments; old states are forks | Tested |
+| **Rollback** | Signed State Acknowledgments and Checkpoint Tokens; old states are forks | Tested |
+| **Resumption abuse** | Checkpoint Tokens are single-use, expire, are bound to the winding count and revoked by any other session; the Target still signs; fresh key exchange; a token holder with another history is a fork | Tested: reuse, expiry, revocation, forged or misplaced tokens, altered binders, clones resuming first or second, ticket guessing |
+| **Ledger rewriting** | Hash chain, Merkle tree, Target-signed heads kept by auditors, consistency proofs | Tested: edited and deleted events; an operator rewriting history with the real keys is exposed by an earlier head |
 | **Tampering** | Strict parsing, signatures, AEAD | Tested: every message, bit by bit; fuzzing |
 | **Downgrade** | Suite fixed at enrollment; version byte fixed | Tested |
 | **Lockout by an attacker** | Failures limited per network address, never per device ID; altered proofs can't trigger quarantine | Tested |
 | **Eavesdropping, later key theft** | Ephemeral key exchange gives forward secrecy | By construction |
 | **Quantum attacker recording traffic** | Suite 3 hybrid key exchange (ML-KEM-768) | Session confidentiality only; authentication is still classical |
 | **Compromised Target** | — | Out of scope: the Target is trusted |
-| **Compromised device while running** | Measured-boot attestation planned | Not covered in v0.1 |
+| **Compromised device while running** | Measured-boot attestation planned | Not covered yet |
 
 See `SECURITY.md` for the full threat model and limitations.
 
@@ -237,7 +275,7 @@ See `SECURITY.md` for the full threat model and limitations.
 **Administrative controls (layered defense):**
 - Rate limiting per network address (default 10 failures / 60 s → 5-minute cooldown).
 - Release and re-enrollment by an operator (`hum target release`, then a new token).
-- Forensic log of every enrollment, session, refusal, fork and release, hash-chained so edits are detectable (`hum target log --verify`).
+- Forensic log of every enrollment, session, sign-off, resumption, refusal, fork and release, hash-chained and in a Merkle tree, so edits are detectable (`hum target log --verify`) and provable to outsiders through signed heads (`hum target head`, `hum audit`).
 
 ---
 
@@ -246,8 +284,10 @@ See `SECURITY.md` for the full threat model and limitations.
 | Component | Status |
 |---|---|
 | `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
-| `hum` CLI — `target init / token / serve / devices / log / release`, `source enroll / send / status` | **v0.1** |
-| TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2 (on main)** |
+| `hum` CLI — `target init / token / serve / devices / log / release / head / prove`, `source enroll / send / status`, `audit` | **v0.1–v0.2** |
+| Sign-off with Checkpoint Tokens and resumption | **v0.2** |
+| Merkle ledger with signed heads, inclusion and consistency proofs, offline audit | **v0.2** |
+| TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
 | Secure element anchors (e.g. ATECC608, SE050) | planned v0.3 |
 | Rust crate, C FFI for embedded | planned |
 | Target daemon API (REST/gRPC), Prometheus metrics | planned |
@@ -257,15 +297,16 @@ See `SECURITY.md` for the full threat model and limitations.
 
 ## 9. PERFORMANCE CHARACTERISTICS
 
-Measured with the Python reference implementation (Python 3.12, Intel Core i5-8257U at 1.4 GHz, macOS 15.8), both sides in one process, including a durable ledger write:
+Measured with the Python reference implementation (Python 3.12, Intel Core i5-8257U at 1.4 GHz, macOS 15.8), both sides in one process, including durable ledger writes; medians of 40 runs, all in one sitting (absolute times vary with machine load):
 
-| Suite | Full session handshake (median) | Handshake bytes (HELLO + CHALLENGE + PROOF + ACK) |
-|---|---|---|
-| 1 (X25519) | ≈ 2.9 ms | ≈ 420 |
-| 2 (P-256) | ≈ 3.0 ms | ≈ 490 |
-| 3 (hybrid post-quantum) | ≈ 3.3 ms | ≈ 2,700 |
+| Device anchor, suite | Full session | Resumed session | Bytes, full / resumed (4 handshake messages) |
+|---|---|---|---|
+| software Ed25519, 1 (X25519) | ≈ 5.3 ms | ≈ 5.2 ms | ≈ 416 / 398 |
+| software Ed25519, 2 (P-256) | ≈ 5.6 ms | ≈ 5.5 ms | ≈ 482 / 464 |
+| software Ed25519, 3 (hybrid post-quantum) | ≈ 6.0 ms | ≈ 5.8 ms | ≈ 2,688 / 2,670 |
+| TPM 2.0 on swtpm, 1 (X25519) | ≈ 8.5 ms | ≈ 5.0 ms | ≈ 423 / 398 |
 
-With the device's key in a TPM anchor on swtpm (same machine), one TPM signature (load, sign, flush) takes ≈ 1.5 ms and a full session handshake ≈ 5.2–5.7 ms. The State Acknowledgment is 79–87 bytes. On real hardware the anchor dominates: a discrete TPM typically takes tens of milliseconds or more per signature. Targets for microcontrollers (e.g. Cortex-M4) apply to the planned C implementation and have not been measured.
+Resumption removes exactly one thing, the device's signature, so it matters in proportion to how slowly the anchor signs. With a software key that is nothing; on swtpm one TPM signature (load, sign, flush) takes ≈ 1.5 ms plus round trips; a discrete TPM typically takes tens of milliseconds or more, and a microcontroller doing ECC in software far longer. The State Acknowledgment is 79–87 bytes. Targets for microcontrollers (e.g. Cortex-M4) apply to the planned C implementation and have not been measured.
 
 ---
 
@@ -291,8 +332,8 @@ With the device's key in a TPM anchor on swtpm (same machine), one TPM signature
 
 ## 12. ROADMAP
 
-**v0.1 (current)** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
-**v0.2** — TPM 2.0 anchor (done); Sign-off / Checkpoint Tokens and fast resumption; Merkle ledger with signed heads
+**v0.1** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
+**v0.2 (current)** — TPM 2.0 anchor; Sign-off with Checkpoint Tokens and resumption; Merkle ledger with signed heads and offline audit
 **v0.3** — Device attestation (TPM quotes); secure element anchors; Rust SDK
 **v0.4** — Target daemon API, metrics, Sentinel dashboard
 **v1.0** — Independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen

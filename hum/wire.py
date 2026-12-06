@@ -39,6 +39,9 @@ class Msg(IntEnum):
     ACK = 6             # Target -> Source: signed State Acknowledgment (the new winding count)
     REJECT = 7          # Target -> Source: generic refusal
     RECORD = 8          # either way: an encrypted application record
+    RESUME = 9          # Source -> Target: resume from a Checkpoint Token (instead of HELLO)
+    RESUME_PROOF = 10   # Source -> Target: winding count, checkpoint binder + winding MAC (no signature)
+    CHECKPOINT = 11     # Target -> Source, inside the session at Sign-off: signed Checkpoint Token
 
 
 SCHEMA = {
@@ -51,6 +54,10 @@ SCHEMA = {
     Msg.ACK: (("k", "u64"), ("sig", "var")),
     Msg.REJECT: (("code", "u8"),),
     Msg.RECORD: (("seq", "u64"), ("data", "blob")),
+    Msg.RESUME: (("suite", "u8"), ("device_id", ("fixed", 16)), ("ticket", ("fixed", 16)), ("eph", "var"),
+                 ("nonce", ("fixed", 32))),
+    Msg.RESUME_PROOF: (("k", "u64"), ("flags", "u8"), ("binder", ("fixed", 32)), ("mac", ("fixed", 32))),
+    Msg.CHECKPOINT: (("ticket", ("fixed", 16)), ("k", "u64"), ("expires", "u64"), ("sig", "var")),
 }
 
 # REJECT codes are deliberately coarse: a refused party learns nothing about why.

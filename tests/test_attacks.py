@@ -78,6 +78,7 @@ def test_device_without_the_key_is_refused_and_not_quarantined(world, tmp_path):
     victim = world.new_device()
     attacker = world.new_device()                     # a real device, but not the victim
     attacker.state["device_id"] = victim.id          # claim the victim's identity
+    attacker._save()
     with pytest.raises(Rejected):
         world.session(attacker)
     assert world.record(victim).status == ACTIVE      # can't get the victim quarantined either
@@ -132,6 +133,7 @@ def test_clone_that_lies_about_a_retry_is_caught_when_the_original_returns(world
     clone = world.clone(dev, "clone")
     world.session(dev)
     clone.state["winding"]["pending"] = True      # pretends its last attempt was lost
+    clone._save()
     world.session(clone)                            # accepted once as a recovery...
     with pytest.raises(Rejected):
         world.session(dev)                          # ...until the original's history no longer fits
@@ -252,6 +254,7 @@ def test_any_altered_byte_fails_safely(tmp_path, which):
 def test_suite_cannot_be_changed_after_enrollment(world):
     dev = world.new_device()
     dev.state["suite"] = 2
+    dev._save()
     with pytest.raises(Rejected):
         world.session(dev)
 
@@ -283,6 +286,7 @@ def test_rate_limit_blocks_the_attacker_not_the_victim(world):
     victim = world.new_device()
     attacker = world.new_device()
     attacker.state["device_id"] = victim.id
+    attacker._save()
     codes = []
     for _ in range(12):
         try:

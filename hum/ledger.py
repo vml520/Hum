@@ -6,7 +6,13 @@ token secrets) are encrypted at rest with a ledger key kept outside the database
 copied database file alone gives nothing away.
 
 Each event's hash covers the previous event's hash, forming a chain: editing or deleting a
-past event breaks every hash after it, which `verify_chain()` reports.
+past event breaks every hash after it, which `verify_chain()` reports. Every event is also a
+leaf of a Merkle tree (merkle.py, as in Certificate Transparency); the Target signs tree heads,
+and inclusion and consistency proofs let anyone holding a signed head check the log without
+trusting the machine it lives on.
+
+Checkpoint Tokens issued at Sign-off are kept here too: at most one per device, single-use,
+bound to the winding count it was issued at, with its secret encrypted like the others.
 """
 from __future__ import annotations
 
@@ -20,6 +26,7 @@ from typing import Optional
 
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 
+from . import merkle
 from .crypto import sha256
 
 SCHEMA = """
@@ -34,6 +41,13 @@ CREATE TABLE IF NOT EXISTS tokens(
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY, ts REAL NOT NULL, device TEXT, kind TEXT NOT NULL,
   detail TEXT NOT NULL, prev TEXT NOT NULL, hash TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS merkle(
+  level INTEGER NOT NULL, idx INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(level, idx));
+CREATE TABLE IF NOT EXISTS heads(
+  size INTEGER NOT NULL, ts INTEGER NOT NULL, root BLOB NOT NULL, sig BLOB NOT NULL, PRIMARY KEY(size, ts));
+CREATE TABLE IF NOT EXISTS checkpoints(
+  device TEXT PRIMARY KEY, ticket TEXT NOT NULL, secret BLOB NOT NULL, k INTEGER NOT NULL,
+  expires REAL NOT NULL, created REAL NOT NULL);
 """
 CHAIN_START = "0" * 64
 
@@ -68,6 +82,7 @@ class Ledger:
         self.db.execute("PRAGMA synchronous=FULL")
         self.db.executescript(SCHEMA)
         self._aead = ChaCha20Poly1305(key)
+        self._merkle_catch_up()                  # ledgers from before the Merkle tree (v0.1)
 
     # -------------------------------------------------------------- secrets at rest
     def _seal(self, where: str, value: bytes) -> bytes:
@@ -121,16 +136,42 @@ class Ledger:
     def devices(self) -> list:
         return [self.get_device(r[0]) for r in self.db.execute("SELECT id FROM devices ORDER BY created")]
 
+    # -------------------------------------------------------------- checkpoints (Sign-off)
+    def put_checkpoint(self, did: str, ticket: bytes, secret: bytes, k: int, expires: float) -> None:
+        t = ticket.hex()
+        self.db.execute("INSERT OR REPLACE INTO checkpoints(device, ticket, secret, k, expires, created) "
+                        "VALUES(?,?,?,?,?,?)", (did, t, self._seal(f"checkpoint|{did}|{t}", secret), k, expires,
+                                                time.time()))
+
+    def get_checkpoint(self, did: str) -> Optional[dict]:
+        row = self.db.execute("SELECT ticket, secret, k, expires FROM checkpoints WHERE device=?", (did,)).fetchone()
+        if not row:
+            return None
+        return {"ticket": bytes.fromhex(row[0]), "secret": self._open(f"checkpoint|{did}|{row[0]}", row[1]),
+                "k": row[2], "expires": row[3]}
+
+    def drop_checkpoint(self, did: str) -> None:
+        self.db.execute("DELETE FROM checkpoints WHERE device=?", (did,))
+
     # -------------------------------------------------------------- event chain
     def log(self, kind: str, device: Optional[str], detail: dict) -> None:
-        prev = self.db.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
-        prev = prev[0] if prev else CHAIN_START
-        seq = (self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]) + 1
-        ts = round(time.time(), 6)
-        body = json.dumps(detail, sort_keys=True, separators=(",", ":"))
-        h = _event_hash(prev, seq, ts, device, kind, body)
-        self.db.execute("INSERT INTO events(seq, ts, device, kind, detail, prev, hash) VALUES(?,?,?,?,?,?,?)",
-                        (seq, ts, device, kind, body, prev, h))
+        # A savepoint makes the event and its Merkle nodes one unit, inside or outside a transaction.
+        self.db.execute("SAVEPOINT hum_log")
+        try:
+            prev = self.db.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+            prev = prev[0] if prev else CHAIN_START
+            seq = (self.db.execute("SELECT COALESCE(MAX(seq), 0) FROM events").fetchone()[0]) + 1
+            ts = round(time.time(), 6)
+            body = json.dumps(detail, sort_keys=True, separators=(",", ":"))
+            h = _event_hash(prev, seq, ts, device, kind, body)
+            self.db.execute("INSERT INTO events(seq, ts, device, kind, detail, prev, hash) VALUES(?,?,?,?,?,?,?)",
+                            (seq, ts, device, kind, body, prev, h))
+            self._merkle_add(seq - 1, merkle.leaf_hash(event_leaf(seq, ts, device, kind, body)))
+        except BaseException:
+            self.db.execute("ROLLBACK TO hum_log")
+            self.db.execute("RELEASE hum_log")
+            raise
+        self.db.execute("RELEASE hum_log")
 
     def events(self, device: Optional[str] = None, limit: int = 100) -> list:
         q = "SELECT seq, ts, device, kind, detail FROM events"
@@ -157,9 +198,76 @@ class Ledger:
         row = self.db.execute("SELECT hash FROM events ORDER BY seq DESC LIMIT 1").fetchone()
         return row[0] if row else CHAIN_START
 
+    def event(self, seq: int) -> Optional[dict]:
+        """One event with exactly the fields its Merkle leaf is made from."""
+        row = self.db.execute("SELECT seq, ts, device, kind, detail FROM events WHERE seq=?", (seq,)).fetchone()
+        if not row:
+            return None
+        return {"seq": row[0], "ts": repr(row[1]), "device": row[2], "kind": row[3], "detail": row[4]}
+
+    # -------------------------------------------------------------- Merkle tree
+    def _node(self, level: int, idx: int) -> bytes:
+        row = self.db.execute("SELECT hash FROM merkle WHERE level=? AND idx=?", (level, idx)).fetchone()
+        if row is None:
+            raise LookupError(f"Merkle node ({level}, {idx}) is missing")
+        return row[0]
+
+    def _merkle_add(self, index: int, h: bytes) -> None:
+        level = 0
+        self.db.execute("INSERT INTO merkle(level, idx, hash) VALUES(0,?,?)", (index, h))
+        while index & 1:
+            h = merkle.node_hash(self._node(level, index - 1), h)
+            level, index = level + 1, index >> 1
+            self.db.execute("INSERT INTO merkle(level, idx, hash) VALUES(?,?,?)", (level, index, h))
+
+    def _merkle_catch_up(self) -> None:
+        have = self.db.execute("SELECT COUNT(*) FROM merkle WHERE level=0").fetchone()[0]
+        rows = self.db.execute("SELECT seq, ts, device, kind, detail FROM events WHERE seq>? ORDER BY seq",
+                               (have,)).fetchall()
+        if rows:
+            with self.transaction():
+                for seq, ts, device, kind, body in rows:
+                    self._merkle_add(seq - 1, merkle.leaf_hash(event_leaf(seq, ts, device, kind, body)))
+
+    def size(self) -> int:
+        return self.db.execute("SELECT COUNT(*) FROM merkle WHERE level=0").fetchone()[0]
+
+    def root(self, size: Optional[int] = None) -> bytes:
+        return merkle.root(self._node, self.size() if size is None else size)
+
+    def inclusion_proof(self, seq: int, size: int) -> list:
+        return merkle.inclusion_proof(self._node, seq - 1, size)
+
+    def consistency_proof(self, old: int, new: int) -> list:
+        return merkle.consistency_proof(self._node, old, new)
+
+    def verify_merkle(self) -> bool:
+        """Rebuild the tree from the events and compare it with the stored nodes."""
+        tree = merkle.MemoryTree()
+        for seq, ts, device, kind, body in self.db.execute(
+                "SELECT seq, ts, device, kind, detail FROM events ORDER BY seq"):
+            tree.append(merkle.leaf_hash(event_leaf(seq, ts, device, kind, body)))
+        stored = {(lv, i): h for lv, i, h in self.db.execute("SELECT level, idx, hash FROM merkle")}
+        built = {(lv, i): h for lv, hs in enumerate(tree.levels) for i, h in enumerate(hs)}
+        return stored == built
+
+    # -------------------------------------------------------------- signed tree heads
+    def add_head(self, size: int, ts_ms: int, root: bytes, sig: bytes) -> None:
+        self.db.execute("INSERT OR REPLACE INTO heads(size, ts, root, sig) VALUES(?,?,?,?)", (size, ts_ms, root, sig))
+
+    def heads(self) -> list:
+        return [{"size": r[0], "timestamp": r[1], "root": r[2], "sig": r[3]}
+                for r in self.db.execute("SELECT size, ts, root, sig FROM heads ORDER BY size, ts")]
+
 
 def _event_hash(prev: str, seq: int, ts: float, device, kind: str, body: str) -> str:
     return sha256(json.dumps([prev, seq, repr(ts), device, kind, body], separators=(",", ":")).encode()).hex()
+
+
+def event_leaf(seq: int, ts, device, kind: str, body: str) -> bytes:
+    """The bytes an event contributes to the Merkle tree. `ts` is the float, or its repr()."""
+    return b"hum/1 event " + json.dumps([seq, ts if isinstance(ts, str) else repr(ts), device, kind, body],
+                                        separators=(",", ":")).encode()
 
 
 class _Tx:

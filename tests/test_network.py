@@ -56,6 +56,48 @@ def test_tcp_end_to_end(tmp_path, suite):
     assert t.ledger.get_device(dev.id).status == "quarantined"
 
 
+@pytest.mark.parametrize("suite", [1, 3])
+def test_sign_off_and_resume_over_tcp(tmp_path, suite):
+    async def main():
+        t = Target.init(tmp_path / "t")
+
+        async def handler(device_id, data):
+            return b"got " + data
+        server = await serve(t, handler, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        dev, token = Device.create(tmp_path / "d", t.issue_token(suite, 1, "net", f"127.0.0.1:{port}"))
+        await (await enroll(dev, token)).close()
+
+        ch = await connect(dev)
+        assert not ch.resumed
+        await ch.send(b"a")
+        assert await ch.recv(5) == b"got a"
+        assert await ch.sign_off()                       # Checkpoint Token received
+        saved = dict(dev.state["checkpoint"])
+
+        ch = await connect(dev)                          # resumes: no device signature
+        assert ch.resumed and ch.winding_count == 2
+        await ch.send(b"b")
+        assert await ch.recv(5) == b"got b"
+        await ch.close()                                 # a plain close leaves no token
+
+        assert dev.checkpoint is None
+        dev.state["checkpoint"] = saved                  # an already-used token...
+        dev._save()
+        ch = await connect(dev)                          # ...is declined, and connect falls back
+        assert not ch.resumed and ch.winding_count == 3
+        await ch.send(b"c")
+        assert await ch.recv(5) == b"got c"
+        await ch.close()
+        server.close()
+        await server.wait_closed()
+        return t, dev
+    t, dev = asyncio.run(main())
+    rec = t.ledger.get_device(dev.id)
+    assert rec.status == "active" and rec.k == dev.winding.k == 3
+    assert [e["kind"] for e in t.ledger.events(dev.id, 100)].count("resumed") == 1
+
+
 def test_cli_end_to_end(tmp_path):
     env = dict(os.environ, PYTHONPATH=str(ROOT))
     hum = [sys.executable, "-m", "hum"]
@@ -79,10 +121,16 @@ def test_cli_end_to_end(tmp_path):
                 time.sleep(0.1)
         assert "Enrolled device" in run("source", "enroll", str(tmp_path / "d"), bundle, "--key-type", "p256")
         assert "winding 1: received: hello there" in run("source", "send", str(tmp_path / "d"), "hello", "there")
-        assert "winding 2:" in run("source", "send", str(tmp_path / "d"), "again")
-        assert '"winding_count": 2' in run("source", "status", str(tmp_path / "d"))
+        assert "suspended" in run("target", "devices", str(tmp_path / "t"))           # signed off
+        assert "resumable_until" in run("source", "status", str(tmp_path / "d"))
+        assert "winding 2 (resumed): received: again" in run("source", "send", str(tmp_path / "d"), "again")
+        assert "winding 3: received: in full" in run("source", "send", str(tmp_path / "d"), "in", "full", "--full")
+        status = run("source", "status", str(tmp_path / "d"))
+        assert '"winding_count": 3' in status and "resumable_until" not in status
         listing = run("target", "devices", str(tmp_path / "t"))
-        assert "active" in listing and " 2 " in listing
+        assert "active" in listing and " 3 " in listing
+        log = run("target", "log", str(tmp_path / "t"))
+        assert "signed off" in log and "resumed" in log
         assert "intact" in run("target", "log", str(tmp_path / "t"), "--verify")
     finally:
         server.terminate()

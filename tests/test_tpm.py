@@ -212,6 +212,23 @@ def test_target_and_device_both_in_tpms(swtpm, tmp_path):
     assert t.ledger.events(limit=1000)[0]["detail"]["anchor"] == "tpm"
 
 
+def test_tpm_device_keeps_its_checkpoint_in_memory_only(swtpm, tmp_path, monkeypatch):
+    """A Checkpoint Token is a bearer secret. On disk it would let a copy of the device's files
+    authenticate without the TPM, so a TPM device holds it in memory only."""
+    tpm = swtpm()
+    w = World(tmp_path)
+    dev = tpm_device(w, tmp_path, "sensor", tpm.tcti)
+    assert w.sign_off(dev, w.session(dev)) is not None
+    assert "checkpoint" not in (tmp_path / "sensor" / "device.json").read_text()
+    signs = []
+    real = TpmAnchor.sign
+    monkeypatch.setattr(TpmAnchor, "sign", lambda self, msg: signs.append(1) or real(self, msg))
+    w.resume(dev)                                                 # same process: resumes, no TPM signature
+    assert signs == [] and w.record(dev).k == 2
+    w.sign_off(dev, w.session(dev))
+    assert Device.load(tmp_path / "sensor").checkpoint is None   # a restart (or a copy) has no token
+
+
 def test_cli_with_tpm_anchors(swtpm, tmp_path):
     tpm = swtpm()
     env = dict(os.environ, PYTHONPATH=str(ROOT))

@@ -6,12 +6,15 @@
     hum target devices DIR
     hum target log DIR [--device ID] [--verify]
     hum target release DIR DEVICE_ID
+    hum target head DIR [--since HEAD.json]          sign the ledger's Merkle tree head
+    hum target prove DIR SEQ                         inclusion proof for one event
 
     hum source enroll DIR BUNDLE [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
-    hum source send DIR MESSAGE...
+    hum source send DIR MESSAGE... [--full]
     hum source status DIR
 
     hum tpm check [--tpm TCTI]
+    hum audit FILE --key TARGET_KEY [--previous HEAD.json]   check heads and proofs offline
 
 TCTI names a TPM 2.0: device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT. The HUM_TPM
 environment variable sets it too.
@@ -20,13 +23,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import base64
 import json
 import sys
 import time
 
-from . import __version__
+from . import __version__, merkle
 from .anchors import ANCHOR_KINDS
 from .crypto import KEY_TYPE_NAMES, P256, SUITE_ALIASES, get_suite, verify
+from .ledger import ACTIVE, event_leaf
 from .net import connect, enroll, serve
 from .source import Device, Rejected
 from .target import Target
@@ -92,18 +97,102 @@ def target_devices(a):
         return
     print(f"{'DEVICE':34} {'STATUS':12} {'WINDING':>7}  {'KEY':8} {'SUITE':6} LAST SEEN")
     for d in devs:
-        print(f"{d.id:34} {d.status:12} {d.k:>7}  {KEY_TYPE_NAMES[d.key_type]:8} {d.suite:<6} {_when(d.last_seen)}"
-              + (f"\n{'':34} {d.note}" if d.note else ""))
+        status, note = d.status, d.note
+        cp = t.ledger.get_checkpoint(d.id)
+        if d.status == ACTIVE and cp and cp["k"] == d.k and cp["expires"] > time.time():
+            status, note = "suspended", f"signed off; can resume until {_when(cp['expires'])}"
+        print(f"{d.id:34} {status:12} {d.k:>7}  {KEY_TYPE_NAMES[d.key_type]:8} {d.suite:<6} {_when(d.last_seen)}"
+              + (f"\n{'':34} {note}" if note else ""))
 
 
 def target_log(a):
     t = Target.open(a.dir)
     if a.verify:
-        ok, n, bad = t.ledger.verify_chain()
-        print(f"Event chain {'intact' if ok else 'BROKEN at event ' + str(bad)}: {n} events, head {t.ledger.head()[:16]}…")
-        sys.exit(0 if ok else 1)
+        r = t.verify_ledger()
+        print(f"Event chain {'intact' if r['chain_ok'] else 'BROKEN at event ' + str(r['first_bad_event'])}: "
+              f"{r['events']} events")
+        print(f"Merkle tree {'matches the events' if r['merkle_ok'] else 'DOES NOT MATCH the events'}"
+              + (f", root {r['root'][:16]}…" if r["root"] else ""))
+        print(f"Signed heads: {r['heads'] - len(r['bad_heads'])} of {r['heads']} verify"
+              + (f"; BAD at sizes {r['bad_heads']}" if r["bad_heads"] else ""))
+        sys.exit(0 if r["ok"] else 1)
     for e in t.ledger.events(a.device, a.limit):
         print(f"{e['seq']:>5}  {_when(e['ts'])}  {(e['device'] or '-')[:12]:12}  {e['kind']:28} {json.dumps(e['detail'])}")
+
+
+def _read_json(path) -> dict:
+    with open(path) as f:
+        return json.load(f)
+
+
+def target_head(a):
+    t = Target.open(a.dir)
+    head = t.sign_head()
+    if a.since:
+        old = _read_json(a.since)
+        old = old.get("head", old)
+        proof = t.ledger.consistency_proof(old["size"], head["size"]) if old["size"] <= head["size"] else []
+        head["consistency"] = {"from": old, "proof": [h.hex() for h in proof]}
+        if not merkle.verify_consistency(old["size"], head["size"], bytes.fromhex(old["root"]),
+                                         bytes.fromhex(head["root"]), proof):
+            print(json.dumps(head, indent=2))
+            print("hum: this ledger does NOT extend the earlier head: its history has changed", file=sys.stderr)
+            sys.exit(1)
+    print(json.dumps(head, indent=2))
+
+
+def target_prove(a):
+    t = Target.open(a.dir)
+    event = t.ledger.event(a.seq)
+    if event is None:
+        raise KeyError(f"no event {a.seq}")
+    head = t.sign_head()
+    print(json.dumps({"hum_inclusion": 1, "event": event, "head": head,
+                      "proof": [h.hex() for h in t.ledger.inclusion_proof(a.seq, head["size"])]}, indent=2))
+
+
+def audit(a):
+    """Verify signed heads, consistency and inclusion proofs with nothing but the Target's key."""
+    doc = _read_json(a.file)
+    head = doc.get("head", doc)
+    key = bytes.fromhex(a.key)
+    checks = []
+
+    def check_head(h, what):
+        ok = (bytes.fromhex(h["target_key"]) == key and merkle.verify_head(
+            int(h["target_key_type"]), key, int(h["size"]), int(h["timestamp"]), bytes.fromhex(h["root"]),
+            base64.b64decode(h["signature"])))
+        checks.append((ok, f"{what}: size {h['size']}, signed {_when(h['timestamp'] / 1000)}, by this Target"))
+        return ok
+
+    if "hum_head" not in head:
+        raise ValueError("not a Hum head or proof file")
+    check_head(head, "head")
+    cons = doc.get("consistency")
+    if cons:
+        old = cons["from"]
+        check_head(old, "earlier head")
+        ok = merkle.verify_consistency(int(old["size"]), int(head["size"]), bytes.fromhex(old["root"]),
+                                       bytes.fromhex(head["root"]), [bytes.fromhex(x) for x in cons["proof"]])
+        checks.append((ok, f"the log of size {head['size']} extends the log of size {old['size']} (append-only)"))
+    if a.previous:
+        prev = _read_json(a.previous)
+        prev = prev.get("head", prev)
+        if prev["size"] == head["size"]:
+            checks.append((prev["root"] == head["root"], "same size as the previous head, and the same root"))
+        elif cons and (cons["from"]["size"], cons["from"]["root"]) == (prev["size"], prev["root"]):
+            checks.append((True, "the consistency proof starts from the previous head"))
+        else:
+            checks.append((False, "no consistency proof from the previous head (make one: hum target head --since)"))
+    if "event" in doc:
+        e = doc["event"]
+        leaf = merkle.leaf_hash(event_leaf(int(e["seq"]), e["ts"], e["device"], e["kind"], e["detail"]))
+        ok = merkle.verify_inclusion(leaf, int(e["seq"]) - 1, int(head["size"]), [bytes.fromhex(x) for x in doc["proof"]],
+                                     bytes.fromhex(head["root"]))
+        checks.append((ok, f"event {e['seq']} ({e['kind']}) is in the log"))
+    for ok, text in checks:
+        print(f"{'OK  ' if ok else 'FAIL'}  {text}")
+    sys.exit(0 if checks and all(ok for ok, _ in checks) else 1)
 
 
 def target_release(a):
@@ -129,14 +218,18 @@ def source_send(a):
     dev = Device.load(a.dir)
 
     async def main():
-        ch = await connect(dev)
+        ch = await connect(dev, resume=not a.full)
         await ch.send(" ".join(a.message).encode())
         reply = await ch.recv(30)
-        await ch.close()
-        return ch.winding_count, reply
+        if dev.persist_checkpoints and not a.full:
+            await ch.sign_off()             # the next send can resume without signing
+        else:
+            await ch.close()
+        return ch, reply
 
-    k, reply = asyncio.run(main())
-    print(f"winding {k}: {reply.decode(errors='replace') if reply is not None else '(no reply)'}")
+    ch, reply = asyncio.run(main())
+    how = " (resumed)" if ch.resumed else ""
+    print(f"winding {ch.winding_count}{how}: {reply.decode(errors='replace') if reply is not None else '(no reply)'}")
 
 
 def source_status(a):
@@ -186,17 +279,29 @@ def main(argv=None):
     c.add_argument("--verify", action="store_true"); c.set_defaults(fn=target_log)
     c = t.add_parser("release", help="clear a quarantined device so it can enroll again")
     c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("--reason", default=""); c.set_defaults(fn=target_release)
+    c = t.add_parser("head", help="sign and print the ledger's Merkle tree head")
+    c.add_argument("dir"); c.add_argument("--since", metavar="HEAD.json", help="add a consistency proof from this earlier head")
+    c.set_defaults(fn=target_head)
+    c = t.add_parser("prove", help="print an inclusion proof for one event")
+    c.add_argument("dir"); c.add_argument("seq", type=int); c.set_defaults(fn=target_prove)
 
     s = sub.add_parser("source", help="enroll and run a device").add_subparsers(dest="cmd", required=True)
     c = s.add_parser("enroll", help="enroll with a bundle from the Target")
     c.add_argument("dir"); c.add_argument("bundle"); _anchor_args(c); c.set_defaults(fn=source_enroll)
     c = s.add_parser("send", help="authenticate and send a message")
-    c.add_argument("dir"); c.add_argument("message", nargs="+"); c.set_defaults(fn=source_send)
+    c.add_argument("dir"); c.add_argument("message", nargs="+")
+    c.add_argument("--full", action="store_true", help="authenticate in full: don't resume, don't sign off")
+    c.set_defaults(fn=source_send)
     c = s.add_parser("status", help="show this device"); c.add_argument("dir"); c.set_defaults(fn=source_status)
 
     s = sub.add_parser("tpm", help="check a TPM 2.0 for use as an anchor").add_subparsers(dest="cmd", required=True)
     c = s.add_parser("check", help="reach the TPM and test signing with a key inside it")
     c.add_argument("--tpm", help="device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT"); c.set_defaults(fn=tpm_check)
+
+    c = sub.add_parser("audit", help="verify a signed head or proof offline, with only the Target's public key")
+    c.add_argument("file"); c.add_argument("--key", required=True, help="the Target's public key (hex)")
+    c.add_argument("--previous", metavar="HEAD.json", help="an earlier head this one must extend")
+    c.set_defaults(fn=audit)
 
     a = p.parse_args(argv)
     try:

@@ -10,6 +10,11 @@ The Target's public key comes from the enrollment bundle and is pinned: a Target
 sign with that key is refused before the device reveals anything. A new winding state is
 saved (atomically) only after the Target's signed acknowledgment arrives; if anything goes
 wrong before that, the device keeps its previous state, which the Target accepts once more.
+
+A Checkpoint Token from Sign-off lets the next connection resume without the device signing.
+It is a bearer secret, so it is kept where the identity key is no better protected: in
+device.json with a software anchor (whose key file sits beside it anyway), and only in memory
+with a TPM anchor, so that copying the device's files never lets anyone around the TPM.
 """
 from __future__ import annotations
 
@@ -29,9 +34,9 @@ except ImportError:          # Windows: fall back to a per-process lock
 _LOCAL_LOCKS: set = set()
 from .anchors import anchor_path, load_anchor, new_anchor, write_private
 from .crypto import KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_finish, kx_start, sig_input, verify
-from .session import Session, derive_keys
-from .target import BUNDLE_PREFIX
-from .wire import FLAG_RETRY, Msg, ProtocolError, decode, encode
+from .session import Session, checkpoint_secret, derive_keys, resumption_binder
+from .target import BUNDLE_PREFIX, checkpoint_sig_input
+from .wire import FLAG_RETRY, REJECT_DENIED, Msg, ProtocolError, decode, encode
 
 
 class DeviceBusy(Exception):
@@ -75,6 +80,13 @@ class Rejected(Exception):
         self.code = code
 
 
+class ResumeDeclined(Rejected):
+    """The Target no longer holds this device's Checkpoint Token (used, expired or revoked).
+    The token has been discarded; authenticate with a full session instead."""
+    def __init__(self):
+        super().__init__(REJECT_DENIED)
+
+
 def parse_bundle(bundle: str) -> dict:
     bundle = bundle.strip()
     if not bundle.startswith(BUNDLE_PREFIX):
@@ -93,6 +105,9 @@ class Device:
         self.dir = Path(directory)
         self.anchor = anchor
         self.state = state
+        # Checkpoints go to disk only if the identity key is on disk too (see the module notes).
+        self.persist_checkpoints = getattr(anchor, "kind", None) == "software"
+        self._checkpoint = None
 
     # -------------------------------------------------------------- files
     @classmethod
@@ -129,6 +144,16 @@ class Device:
     def _save(self) -> None:
         write_private(self.dir / "device.json", json.dumps(self.state, indent=2).encode())
 
+    def reload(self) -> None:
+        """Re-read the saved state. Every handshake starts with this (under the device lock), so
+        several processes or Device objects for one device never act on a stale winding."""
+        path = self.dir / "device.json"
+        if path.exists():
+            self.state = json.loads(path.read_text())
+        w = self.state.get("winding")
+        if self._checkpoint and (not w or w["k"] != self._checkpoint["k"]):
+            self._checkpoint = None
+
     @property
     def id(self) -> str:
         return self.state["device_id"]
@@ -147,9 +172,57 @@ class Device:
         return winding.Winding(w["k"], base64.b64decode(w["w"])) if w else None
 
     def commit(self, k: int, w: bytes) -> None:
-        """Save a new winding state (after the Target's signed acknowledgment)."""
+        """Save a new winding state (after the Target's signed acknowledgment). Any checkpoint
+        was for an earlier state, so it goes too."""
         self.state["winding"] = {"k": k, "w": base64.b64encode(w).decode(), "pending": False}
+        self._checkpoint = None
+        self.state.pop("checkpoint", None)
         self._save()
+
+    # -------------------------------------------------------------- checkpoints
+    @property
+    def checkpoint(self) -> Optional[dict]:
+        """The current Checkpoint Token (ticket, k, expires, secret), or None."""
+        if self._checkpoint:
+            return self._checkpoint
+        c = self.state.get("checkpoint")
+        if not c:
+            return None
+        return {"ticket": bytes.fromhex(c["ticket"]), "k": c["k"], "expires": c["expires"],
+                "secret": base64.b64decode(c["secret"])}
+
+    def accept_checkpoint(self, session: Session, data: bytes) -> dict:
+        """Check a CHECKPOINT message from Sign-off and keep it for the next connection.
+        Raises DeviceBusy if a handshake for this device is running right now."""
+        _, f = decode(data, Msg.CHECKPOINT)
+        body = encode(Msg.CHECKPOINT, ticket=f["ticket"], k=f["k"], expires=f["expires"], sig=b"")
+        tk = self.state["target"]
+        if not verify(tk["key_type"], self.target_pub, f["sig"], checkpoint_sig_input(session.binding, body)):
+            raise ProtocolError("the Checkpoint Token is not signed by this device's Target")
+        if f["k"] != session.k:
+            raise ProtocolError("the Checkpoint Token is for a different winding")
+        cp = {"ticket": f["ticket"], "k": f["k"], "expires": f["expires"],
+              "secret": checkpoint_secret(session.resumption_master, f["ticket"])}
+        lock = _HandshakeLock(self.dir)
+        lock.acquire()
+        try:
+            self.reload()
+            if not self.winding or self.winding.k != f["k"]:
+                raise ProtocolError("the device's winding has moved on since this session")
+            if self.persist_checkpoints:
+                self.state["checkpoint"] = {"ticket": cp["ticket"].hex(), "k": cp["k"], "expires": cp["expires"],
+                                            "secret": base64.b64encode(cp["secret"]).decode()}
+                self._save()
+            else:
+                self._checkpoint = cp
+        finally:
+            lock.release()
+        return cp
+
+    def drop_checkpoint(self) -> None:
+        self._checkpoint = None
+        if self.state.pop("checkpoint", None) is not None:
+            self._save()
 
     def mark_pending(self) -> bool:
         """Record, before a proof is sent, that an attempt from the current state is in flight.
@@ -170,11 +243,20 @@ class Device:
             raise RuntimeError("device is not enrolled yet")
         return SourceHandshake(self, "session")
 
+    def resume_handshake(self) -> "SourceHandshake":
+        """Resume from the Checkpoint Token: no device signature."""
+        if not self.checkpoint:
+            raise RuntimeError("no Checkpoint Token to resume from")
+        return SourceHandshake(self, "resumption")
+
     def describe(self) -> dict:
         w = self.state["winding"]
         out = {"device_id": self.id, "key": KEY_TYPE_NAMES[self.state["key_type"]], "anchor": self.anchor.kind,
                "suite": get_suite(self.suite).name, "target": self.state["target"]["address"],
                "enrolled": bool(w), "winding_count": w["k"] if w else None}
+        cp = self.checkpoint
+        if cp:
+            out["resumable_until"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(cp["expires"]))
         if self.anchor.kind == "tpm":
             out["tpm"] = self.anchor.tpm
         return out
@@ -204,15 +286,23 @@ class SourceHandshake:
         if self.state != "start":
             raise ProtocolError("hello already sent")
         self._lock.acquire()
+        self.dev.reload()
+        if self.mode == "resumption" and not self.dev.checkpoint:
+            self.dev.drop_checkpoint()
+            self._fail(ResumeDeclined())                 # another process used or replaced it
         self.kx, share = kx_start(self.dev.suite)
         nonce = os.urandom(32)
         if self.mode == "enrollment":
             msg = encode(Msg.ENROLL_HELLO, suite=self.dev.suite, key_type=self.dev.anchor.key_type,
                          device_pub=self.dev.anchor.public_bytes(), token_id=self.token_info["token_id"],
                          eph=share, nonce=nonce)
+        elif self.mode == "resumption":
+            self.cp = self.dev.checkpoint
+            msg = encode(Msg.RESUME, suite=self.dev.suite, device_id=bytes.fromhex(self.dev.id),
+                         ticket=self.cp["ticket"], eph=share, nonce=nonce)
         else:
             msg = encode(Msg.HELLO, suite=self.dev.suite, device_id=bytes.fromhex(self.dev.id), eph=share, nonce=nonce)
-        self.transcript = Transcript(b"enrollment" if self.mode == "enrollment" else b"session")
+        self.transcript = Transcript(self.mode.encode())
         self.transcript.absorb(msg)
         self.state = "hello"
         return msg
@@ -236,6 +326,9 @@ class SourceHandshake:
             raise ProtocolError("unexpected challenge")
         mtype, f = decode(data, (Msg.CHALLENGE, Msg.REJECT))
         if mtype == Msg.REJECT:
+            if self.mode == "resumption" and f["code"] == REJECT_DENIED:
+                self.dev.drop_checkpoint()
+                self._fail(ResumeDeclined())
             self._fail(Rejected(f["code"]))
         th = self.transcript.peek(encode(Msg.CHALLENGE, eph=f["eph"], nonce=f["nonce"], sig=b""))
         tk = self.dev.state["target"]
@@ -250,6 +343,15 @@ class SourceHandshake:
             m = winding.token_proof(self.token_info["token"], th_mac)
             th_sig = self.transcript.peek(encode(Msg.ENROLL_PROOF, sig=b"", mac=m))
             msg = encode(Msg.ENROLL_PROOF, sig=self.dev.anchor.sign(sig_input(b"device enrollment", th_sig)), mac=m)
+        elif self.mode == "resumption":
+            cur = self.dev.winding
+            self.k = cur.k
+            flags = FLAG_RETRY if self.dev.mark_pending() else 0
+            th_mac = self.transcript.peek(encode(Msg.RESUME_PROOF, k=cur.k, flags=flags, binder=bytes(32), mac=bytes(32)))
+            m = winding.proof(cur.w, th_mac)
+            th_bind = self.transcript.peek(encode(Msg.RESUME_PROOF, k=cur.k, flags=flags, binder=bytes(32), mac=m))
+            msg = encode(Msg.RESUME_PROOF, k=cur.k, flags=flags,
+                         binder=resumption_binder(self.cp["secret"], th_bind), mac=m)
         else:
             cur = self.dev.winding
             self.k = cur.k
@@ -284,4 +386,6 @@ class SourceHandshake:
         finally:
             self.state = "done"
             self._lock.release()
-        return Session(self.dev.suite, derive_keys(self.z, w_new, th4), True, bytes.fromhex(self.dev.id), want_k)
+        session = Session(self.dev.suite, derive_keys(self.z, w_new, th4), True, bytes.fromhex(self.dev.id), want_k)
+        session.resumed = self.mode == "resumption"
+        return session

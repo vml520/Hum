@@ -2,22 +2,28 @@
 
     serve(target, handler)   run a Target; handler(device_id, data) -> reply bytes or None
     enroll(device, token)    enroll once (the first handshake)
-    connect(device)          open a session and return an encrypted Channel
+    connect(device)          open a session and return an encrypted Channel; resumes from a
+                             Checkpoint Token when the device holds one
+    channel.sign_off()       end a session gracefully and receive a Checkpoint Token
+
+Inside the encrypted channel each record starts with one type byte: data, close, sign-off
+request (device to Target) or checkpoint (Target to device).
 """
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Awaitable, Callable, Optional
 
 from .session import Session
-from .source import Device
+from .source import Device, DeviceBusy, ResumeDeclined
 from .target import Target
 from .wire import MAX_BLOB, ProtocolError
 
 MAX_FRAME = MAX_BLOB + 64
 HANDSHAKE_TIMEOUT = 15.0
 IDLE_TIMEOUT = 300.0
-_DATA, _CLOSE = b"\x00", b"\x01"
+_DATA, _CLOSE, _SIGN_OFF, _CHECKPOINT = b"\x00", b"\x01", b"\x02", b"\x03"
 
 
 async def read_frame(reader: asyncio.StreamReader, timeout: float) -> bytes:
@@ -40,8 +46,8 @@ def split_address(address: str, default_port: int = 7300) -> tuple:
 class Channel:
     """An open, authenticated, encrypted connection."""
 
-    def __init__(self, reader, writer, session: Session):
-        self.reader, self.writer, self.session = reader, writer, session
+    def __init__(self, reader, writer, session: Session, device: Optional[Device] = None):
+        self.reader, self.writer, self.session, self.device = reader, writer, session, device
 
     @property
     def device_id(self) -> str:
@@ -51,20 +57,58 @@ class Channel:
     def winding_count(self) -> int:
         return self.session.k
 
+    @property
+    def resumed(self) -> bool:
+        """Whether this session was resumed from a Checkpoint Token."""
+        return self.session.resumed
+
     async def send(self, data: bytes) -> None:
         await write_frame(self.writer, self.session.seal(_DATA + bytes(data)))
 
-    async def recv(self, timeout: float = IDLE_TIMEOUT) -> Optional[bytes]:
-        """The next message, or None when the other side closes."""
+    async def _record(self, timeout: float) -> tuple:
+        """(type, body) of the next record; (None, b"") when the connection ends."""
         try:
             pt = self.session.open(await read_frame(self.reader, timeout))
         except asyncio.IncompleteReadError:
-            return None
-        if pt[:1] == _CLOSE:
-            return None
-        if pt[:1] != _DATA:
+            return None, b""
+        if not pt or pt[:1] not in (_DATA, _CLOSE, _SIGN_OFF, _CHECKPOINT):
             raise ProtocolError("unknown record type")
-        return pt[1:]
+        return pt[:1], pt[1:]
+
+    async def recv(self, timeout: float = IDLE_TIMEOUT) -> Optional[bytes]:
+        """The next message, or None when the other side closes."""
+        kind, body = await self._record(timeout)
+        if kind is None or kind == _CLOSE:
+            return None
+        if kind != _DATA:
+            raise ProtocolError("unexpected control record")
+        return body
+
+    async def sign_off(self, timeout: float = HANDSHAKE_TIMEOUT) -> bool:
+        """Device side: end the session gracefully, asking the Target for a Checkpoint Token
+        so the next connect() can resume without the device signing. Read any replies you want
+        before calling this: data still arriving is discarded. Returns whether a token was
+        received (the Target issues none if this session has been overtaken by another)."""
+        if self.device is None:
+            raise RuntimeError("only the device side of a channel signs off")
+        await write_frame(self.writer, self.session.seal(_SIGN_OFF))
+        got = False
+        try:
+            while True:
+                kind, body = await self._record(timeout)
+                if kind is None or kind == _CLOSE:
+                    break
+                if kind == _CHECKPOINT:
+                    try:
+                        self.device.accept_checkpoint(self.session, body)
+                        got = True
+                    except DeviceBusy:
+                        pass                    # another handshake is under way: it supersedes this token
+                elif kind != _DATA:
+                    raise ProtocolError("unexpected control record")
+        finally:
+            await self.close()
+        return got
 
     async def close(self) -> None:
         try:
@@ -98,9 +142,16 @@ async def serve(target: Target, handler: Handler, host: str = "127.0.0.1", port:
                 return
             channel = Channel(reader, writer, session)
             while True:
-                msg = await channel.recv()
-                if msg is None:
+                kind, msg = await channel._record(IDLE_TIMEOUT)
+                if kind is None or kind == _CLOSE:
                     break
+                if kind == _SIGN_OFF:
+                    checkpoint = target.checkpoint(session)
+                    if checkpoint is not None:
+                        await write_frame(writer, session.seal(_CHECKPOINT + checkpoint))
+                    break
+                if kind != _DATA:
+                    raise ProtocolError("unexpected control record")
                 answer = await handler(channel.device_id, msg)
                 if answer is not None:
                     await channel.send(answer)
@@ -130,7 +181,7 @@ async def _handshake(device: Device, hs, address: Optional[str]) -> Channel:
         hs.abort()
         writer.close()
         raise
-    return Channel(reader, writer, session)
+    return Channel(reader, writer, session, device)
 
 
 async def enroll(device: Device, token_info: dict, address: Optional[str] = None) -> Channel:
@@ -138,6 +189,14 @@ async def enroll(device: Device, token_info: dict, address: Optional[str] = None
     return await _handshake(device, device.enroll_handshake(token_info), address)
 
 
-async def connect(device: Device, address: Optional[str] = None) -> Channel:
-    """Session: prove this device and open an encrypted session."""
+async def connect(device: Device, address: Optional[str] = None, resume: bool = True) -> Channel:
+    """Session: prove this device and open an encrypted session. If the device holds a
+    Checkpoint Token from Sign-off (and resume is True), resume from it first; if the Target
+    declines it, fall back to a full session on a new connection."""
+    cp = device.checkpoint
+    if resume and cp and cp["expires"] > time.time():
+        try:
+            return await _handshake(device, device.resume_handshake(), address)
+        except ResumeDeclined:
+            pass
     return await _handshake(device, device.session_handshake(), address)

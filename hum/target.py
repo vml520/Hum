@@ -13,6 +13,14 @@ Anything else, from a party holding the device's identity key, means two histori
 one identity: a copy has been made. That is a fork, and the device is quarantined until an
 operator releases it and it is enrolled again. (An honest device presenting the previous
 state without the RETRY flag never tried to advance, so someone else did.)
+
+Sign-off and resumption. At the end of a session a device may sign off: the Target issues a
+signed Checkpoint Token whose secret both ends derive from the session. The device's next
+connection can then resume: a MAC with that secret takes the place of the device's signature
+(the slow step on TPMs and secure elements), while the Target still signs, the key exchange is
+fresh, and the winding turns and is checked exactly as in a full session. A checkpoint is
+single-use, expires (Policy.checkpoint_lifetime), and only works from the winding count it was
+issued at, so any other session, a fork, a release or a re-enrollment revokes it.
 """
 from __future__ import annotations
 
@@ -25,12 +33,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
-from . import winding
+from . import merkle, winding
 from .anchors import anchor_exists, anchor_path, load_anchor, new_anchor, write_private
-from .crypto import (KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond,
+from .crypto import (KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond, sha256,
                      load_public_key, mac_equal, sig_input, verify)
 from .ledger import ACTIVE, QUARANTINED, RELEASED, DeviceRecord, Ledger
-from .session import Session, derive_keys
+from .session import Session, checkpoint_secret, derive_keys, resumption_binder
 from .wire import FLAG_RETRY, REJECT_DENIED, REJECT_RETRY_LATER, Msg, ProtocolError, decode, encode
 
 BUNDLE_PREFIX = "hum1-"
@@ -42,6 +50,7 @@ class Policy:
     failure_window: float = 60.0  # seconds
     cooldown: float = 300.0       # seconds blocked after too many failures
     handshake_timeout: float = 30.0
+    checkpoint_lifetime: float = 86400.0   # how long a Checkpoint Token from Sign-off can be resumed
 
 
 class RateLimiter:
@@ -72,6 +81,7 @@ class Target:
         self.ledger = ledger
         self.policy = policy or Policy()
         self.clock = clock
+        self.now = time.time          # wall clock, for Checkpoint Token expiry
         self.limiter = RateLimiter(self.policy, clock)
 
     # -------------------------------------------------------------- setup
@@ -119,10 +129,63 @@ class Target:
         with self.ledger.transaction():
             d.status, d.note = RELEASED, reason or "released by operator"
             self.ledger.put_device(d)
+            self.ledger.drop_checkpoint(did)
             self.ledger.log("released", did, {"reason": d.note})
 
     def handshake(self, peer: str = "") -> "TargetHandshake":
         return TargetHandshake(self, peer)
+
+    # -------------------------------------------------------------- Sign-off
+    def checkpoint(self, session: Session) -> Optional[bytes]:
+        """Sign-off: issue a Checkpoint Token for the device on this session (a CHECKPOINT
+        message to send inside the session). None if the session is no longer the device's
+        latest, i.e. its winding has moved on since; nothing is issued then."""
+        did = session.device_id.hex()
+        ticket = os.urandom(16)
+        expires = int(self.now() + self.policy.checkpoint_lifetime)
+        with self.ledger.transaction():
+            dev = self.ledger.get_device(did)
+            if dev is None or dev.status != ACTIVE or dev.k != session.k or self.policy.checkpoint_lifetime <= 0:
+                return None
+            self.ledger.put_checkpoint(did, ticket, checkpoint_secret(session.resumption_master, ticket),
+                                       dev.k, expires)
+            self.ledger.log("signed off", did, {"k": dev.k, "checkpoint": ticket.hex()[:8], "expires": expires})
+        body = encode(Msg.CHECKPOINT, ticket=ticket, k=session.k, expires=expires, sig=b"")
+        sig = self.anchor.sign(checkpoint_sig_input(session.binding, body))
+        return encode(Msg.CHECKPOINT, ticket=ticket, k=session.k, expires=expires, sig=sig)
+
+    # -------------------------------------------------------------- signed ledger heads
+    def sign_head(self) -> dict:
+        """Sign the ledger's current Merkle tree head and keep it."""
+        size = self.ledger.size()
+        root = self.ledger.root(size)
+        ts = int(self.now() * 1000)
+        sig = self.anchor.sign(merkle.head_message(size, ts, root))
+        self.ledger.add_head(size, ts, root, sig)
+        return self.head_json(size, ts, root, sig)
+
+    def head_json(self, size: int, ts: int, root: bytes, sig: bytes) -> dict:
+        return {"hum_head": 1, "size": size, "timestamp": ts, "root": root.hex(),
+                "signature": base64.b64encode(sig).decode(), "target_key_type": self.anchor.key_type,
+                "target_key": self.anchor.public_bytes().hex()}
+
+    def verify_ledger(self) -> dict:
+        """Check the event hash chain, the Merkle tree against the events, and every signed head."""
+        chain_ok, n, bad = self.ledger.verify_chain()
+        tree_ok = self.ledger.verify_merkle()
+        heads = self.ledger.heads()
+        bad_heads = [h["size"] for h in heads if h["size"] > n or not tree_ok
+                     or h["root"] != self.ledger.root(h["size"])
+                     or not merkle.verify_head(self.anchor.key_type, self.anchor.public_bytes(), h["size"],
+                                               h["timestamp"], h["root"], h["sig"])]
+        return {"ok": chain_ok and tree_ok and not bad_heads, "events": n, "chain_ok": chain_ok,
+                "first_bad_event": bad, "merkle_ok": tree_ok, "root": self.ledger.root(n).hex() if tree_ok else None,
+                "heads": len(heads), "bad_heads": bad_heads}
+
+
+def checkpoint_sig_input(session_binding: bytes, checkpoint_body: bytes) -> bytes:
+    """What the Target signs for a Checkpoint Token: the token, tied to the session it came from."""
+    return sig_input(b"target checkpoint", sha256(session_binding, checkpoint_body))
 
 
 class TargetHandshake:
@@ -142,14 +205,19 @@ class TargetHandshake:
 
     def receive(self, data: bytes):
         if self.state == "start":
-            mtype, f = decode(data, (Msg.HELLO, Msg.ENROLL_HELLO))
-            reply = self._session_hello(data, f) if mtype == Msg.HELLO else self._enroll_hello(data, f)
-            return reply, None
+            mtype, f = decode(data, (Msg.HELLO, Msg.ENROLL_HELLO, Msg.RESUME))
+            if mtype == Msg.HELLO:
+                return self._session_hello(data, f), None
+            if mtype == Msg.RESUME:
+                return self._resume_hello(data, f), None
+            return self._enroll_hello(data, f), None
         if self.state == "challenged":
             if self.t.clock() - self.started > self.t.policy.handshake_timeout:
                 return self._reject("handshake timed out", self.did, count=False), None
             if self.mode == "session":
                 return self._session_proof(data)
+            if self.mode == "resumption":
+                return self._resume_proof(data)
             return self._enroll_proof(data)
         raise ProtocolError("handshake already finished")
 
@@ -180,7 +248,32 @@ class TargetHandshake:
         msg = encode(Msg.ACK, k=k, sig=self.t.anchor.sign(sig_input(b"target ack", th)))
         th4 = self.transcript.absorb(msg)
         self.state = "done"
-        return msg, Session(self.suite, derive_keys(self.z, w_new, th4), False, bytes.fromhex(self.did), k)
+        session = Session(self.suite, derive_keys(self.z, w_new, th4), False, bytes.fromhex(self.did), k)
+        session.resumed = self.mode == "resumption"
+        return msg, session
+
+    def _quarantine_fork(self, dev: DeviceRecord, presented_k: int):
+        """Someone holding the device's credentials presented a history we don't have."""
+        dev.status = QUARANTINED
+        dev.note = f"fork: presented winding {presented_k}, ledger at {dev.k} (previous {dev.prev_k})"
+        self.t.ledger.put_device(dev)
+        self.t.ledger.drop_checkpoint(self.did)
+        self.t.ledger.log("fork detected", self.did, {"presented_k": presented_k, "ledger_k": dev.k,
+                                                       "previous_k": dev.prev_k, "peer": self.peer,
+                                                       "via": self.mode})
+        self.state = "failed"
+        return encode(Msg.REJECT, code=REJECT_DENIED), None
+
+    def _advance(self, dev: DeviceRecord, base: tuple, kind: str, th3: bytes):
+        """Turn the winding from `base` (inside the caller's transaction) and acknowledge."""
+        k_new, w_new = base[0] + 1, winding.advance(base[1], self.z, th3)
+        dev.prev_k, dev.prev_w = base
+        dev.k, dev.w = k_new, w_new
+        dev.confirmed, dev.last_seen, dev.sessions = True, time.time(), dev.sessions + 1
+        self.t.ledger.put_device(dev)
+        self.t.ledger.drop_checkpoint(self.did)       # used, or overtaken by this session
+        self.t.ledger.log(kind, self.did, {"k": k_new, "peer": self.peer})
+        return k_new, w_new
 
     def _proof_th(self, mtype: Msg, f: dict) -> tuple:
         """Transcript hashes for a proof: th_mac (what the MAC covers) and th_sig (what the
@@ -188,6 +281,9 @@ class TargetHandshake:
         if mtype == Msg.PROOF:
             th_mac = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=bytes(32)))
             th_sig = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=f["mac"]))
+        elif mtype == Msg.RESUME_PROOF:
+            th_mac = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], binder=bytes(32), mac=bytes(32)))
+            th_sig = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], binder=bytes(32), mac=f["mac"]))
         else:
             th_mac = self.transcript.peek(encode(mtype, sig=b"", mac=bytes(32)))
             th_sig = self.transcript.peek(encode(mtype, sig=b"", mac=f["mac"]))
@@ -231,19 +327,48 @@ class TargetHandshake:
                 base, kind = (dev.prev_k, dev.prev_w), "session (recovered unacknowledged state)"
             else:
                 # Signed by the real identity key, but with a history we don't have: a fork.
-                dev.status = QUARANTINED
-                dev.note = f"fork: presented winding {f['k']}, ledger at {dev.k} (previous {dev.prev_k})"
-                self.t.ledger.put_device(dev)
-                self.t.ledger.log("fork detected", self.did, {"presented_k": f["k"], "ledger_k": dev.k,
-                                                               "previous_k": dev.prev_k, "peer": self.peer})
-                self.state = "failed"
-                return encode(Msg.REJECT, code=REJECT_DENIED), None
-            k_new, w_new = base[0] + 1, winding.advance(base[1], self.z, th3)
-            dev.prev_k, dev.prev_w = base
-            dev.k, dev.w = k_new, w_new
-            dev.confirmed, dev.last_seen, dev.sessions = True, time.time(), dev.sessions + 1
-            self.t.ledger.put_device(dev)
-            self.t.ledger.log(kind, self.did, {"k": k_new, "peer": self.peer})
+                return self._quarantine_fork(dev, f["k"])
+            k_new, w_new = self._advance(dev, base, kind, th3)
+        return self._ack(k_new, w_new)
+
+    # -------------------------------------------------------------- Resumption
+    def _resume_hello(self, data: bytes, f: dict) -> bytes:
+        self.mode, self.did = "resumption", f["device_id"].hex()
+        if self.t.limiter.blocked(self.peer):
+            return self._reject("rate limited", self.did, REJECT_RETRY_LATER, count=False)
+        dev = self.t.ledger.get_device(self.did)
+        cp = self.t.ledger.get_checkpoint(self.did) if dev else None
+        if dev is None or dev.status != ACTIVE or cp is None or cp["ticket"] != f["ticket"]:
+            return self._reject("checkpoint unknown or already used", self.did)
+        if cp["k"] != dev.k or cp["expires"] <= self.t.now():
+            # The real ticket, just stale: not an attack, so not counted against the address.
+            return self._reject("checkpoint expired or overtaken", self.did, count=False)
+        if f["suite"] != dev.suite:
+            return self._reject("cipher suite does not match enrollment", self.did)
+        self.suite, self.ticket = dev.suite, f["ticket"]
+        try:
+            return self._challenge(b"resumption", data, dev.suite, f["eph"])
+        except ProtocolError as e:
+            return self._reject(str(e), self.did)
+
+    def _resume_proof(self, data: bytes):
+        mtype, f = decode(data, Msg.RESUME_PROOF)
+        th, th_bind = self._proof_th(mtype, f)
+        th3 = self.transcript.peek(data)
+        with self.t.ledger.transaction():
+            dev = self.t.ledger.get_device(self.did)
+            cp = self.t.ledger.get_checkpoint(self.did)
+            if dev is None or dev.status != ACTIVE or cp is None or cp["ticket"] != self.ticket:
+                return self._reject("checkpoint used or revoked during the handshake", self.did), None
+            # The binder stands in for the signature: only a holder of the checkpoint can make it.
+            if not mac_equal(f["binder"], resumption_binder(cp["secret"], th_bind)):
+                return self._reject("bad checkpoint binder", self.did), None
+            self.transcript.absorb(data)
+            # A checkpoint is only valid from the exact winding it was issued at, so nothing but
+            # the current state is acceptable; any other history from a checkpoint holder is a fork.
+            if not (f["k"] == dev.k == cp["k"] and mac_equal(f["mac"], winding.proof(dev.w, th))):
+                return self._quarantine_fork(dev, f["k"])
+            k_new, w_new = self._advance(dev, (dev.k, dev.w), "resumed", th3)
         return self._ack(k_new, w_new)
 
     # -------------------------------------------------------------- Enrollment
@@ -292,6 +417,7 @@ class TargetHandshake:
             now = time.time()
             self.t.ledger.put_device(DeviceRecord(self.did, h["key_type"], h["device_pub"], self.suite, ACTIVE,
                                                   0, w0, None, None, False, self.tid, now, now, 0, None))
+            self.t.ledger.drop_checkpoint(self.did)
             self.t.ledger.use_token(self.tid, self.did)
             self.t.ledger.log("enrolled", self.did, {"key_type": KEY_TYPE_NAMES[h["key_type"]], "suite": self.suite,
                                                     "token": self.tid[:8], "peer": self.peer})

@@ -4,14 +4,15 @@
 
 See README.md for an overview, SPEC.md for the protocol, SECURITY.md for the threat model.
 """
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
+from . import merkle
 from .anchors import SoftwareAnchor, TpmAnchor
 from .net import Channel, connect, enroll, serve
-from .source import Device, DeviceBusy, Rejected
+from .source import Device, DeviceBusy, Rejected, ResumeDeclined
 from .target import Policy, Target
 from .tpm import TpmError
 from .wire import ProtocolError
 
-__all__ = ["Target", "Policy", "Device", "DeviceBusy", "Rejected", "SoftwareAnchor", "TpmAnchor", "TpmError", "serve", "enroll", "connect",
+__all__ = ["Target", "Policy", "Device", "DeviceBusy", "Rejected", "ResumeDeclined", "SoftwareAnchor", "TpmAnchor", "TpmError", "serve", "enroll", "connect",
            "Channel", "ProtocolError", "__version__"]

@@ -4,7 +4,7 @@
 
 Hum lets unattended devices — sensors, gateways, edge nodes, autonomous agents — prove who they are to a server (a *Target*) and talk to it securely, without running a certificate authority. Every device has a key that stays in its anchor (a key file, or a TPM 2.0 chip that never lets it out), and every authentication extends a cryptographic history, the **winding**. If a device's identity is ever copied, the copy and the original end up with two different histories, and Hum detects it.
 
-> **Status: v0.1, pre-release, not yet independently audited.** The protocol uses only standard primitives and is tested against the attacks listed in [SECURITY.md](SECURITY.md), but a new protocol needs outside review before it protects anything important. Production use is gated on v1.0 (audit + formal model).
+> **Status: v0.2, pre-release, not yet independently audited.** The protocol uses only standard primitives and is tested against the attacks listed in [SECURITY.md](SECURITY.md), but a new protocol needs outside review before it protects anything important. Production use is gated on v1.0 (audit + formal model).
 
 ## What it does
 
@@ -13,7 +13,8 @@ Hum lets unattended devices — sensors, gateways, edge nodes, autonomous agents
 - **Encrypted sessions** with forward secrecy (X25519 / ECDH P-256, optionally hybrid post-quantum with ML-KEM-768; ChaCha20-Poly1305 / AES-256-GCM).
 - **Clone detection.** Each authentication turns the winding: `w(k+1) = HKDF(w(k), session secret, transcript)`. One identity with two histories is a *fork*; the Target quarantines it automatically.
 - **Survives the real world.** Lost acknowledgments, power loss mid-handshake and crashes recover without opening a path for clones.
-- **A tamper-evident ledger** of every enrollment, session, refusal and fork.
+- **Sign-off and fast resumption.** A device can end a session with a signed Checkpoint Token and resume next time without signing, which helps devices whose hardware signs slowly.
+- **An auditable ledger** of every enrollment, session, sign-off, refusal and fork: a hash chain and a Merkle tree with Target-signed heads, so outsiders can verify that history was only ever appended to.
 
 The full protocol is in [SPEC.md](SPEC.md).
 
@@ -32,16 +33,20 @@ hum target serve ./target --host 0.0.0.0 --port 7300                  # echo ser
 # On the device (deliver bundle.txt privately: it contains a secret)
 hum source enroll ./device "$(cat bundle.txt)"
 hum source send ./device "temperature 21.4"        # -> winding 1: received: temperature 21.4
+hum source send ./device "temperature 21.6"        # -> winding 2 (resumed): ... (it signed off last time)
 hum source status ./device
 
 # Back on the server
 hum target devices ./target
 hum target log ./target --verify
+hum target head ./target > head.json                   # a signed Merkle head for an auditor to keep
 ```
 
 Options: `--suite x25519|p256|pq` on `target token` (`p256` uses only FIPS-approved algorithms; `pq` adds ML-KEM-768); `--anchor software|tpm` and `--key-type ed25519|p256` on `target init` and `source enroll`. If a device is quarantined after a fork, find the copy, then `hum target release ./target DEVICE_ID` and enroll it again with a new bundle.
 
-To see the whole story — enrollment, sessions, a clone, the fork, quarantine and re-enrollment — run:
+`hum source send` signs off after each message when it can, so the next send resumes; add `--full` to authenticate in full instead.
+
+To see the whole story — enrollment, sessions, Sign-off and resumption, a clone, the fork, quarantine, re-enrollment and a signed ledger proof — run:
 
 ```sh
 python examples/demo.py
@@ -78,6 +83,30 @@ swtpm keeps its secrets in an ordinary state file, so it is for development and 
 
 Hum talks to the TPM through its own small command client (`hum/tpm.py`, standard library only); all the cryptography happens inside the TPM. Not yet available: proving to the Target that a key really is in a TPM (attestation, v0.3), and TPM access on Windows.
 
+## Sign-off and resumption
+
+```python
+channel = await connect(device)        # resumes automatically if the device holds a Checkpoint Token
+await channel.send(b"reading")
+await channel.sign_off()               # instead of close(): ask for a Checkpoint Token
+```
+
+On resumption the device proves itself with a MAC from the token's secret instead of a signature. Everything else stays: the Target signs, the key exchange is fresh, and the winding turns and is checked, so a clone holding a copied token is still caught as a fork. A token works once, expires after 24 hours (`Policy.checkpoint_lifetime`), and any other session revokes it; if the Target declines one, `connect` simply falls back to a full session. With a TPM anchor the token is kept in memory only, never on disk.
+
+## Auditing the ledger
+
+The Target's event log is also a Merkle tree, built as in Certificate Transparency (RFC 9162). The Target signs tree heads with its identity key, and anyone with that public key can check them offline:
+
+```sh
+hum target head ./target > head-monday.json                               # keep this somewhere safe
+hum target head ./target --since head-monday.json > head-tuesday.json     # adds a consistency proof
+hum audit head-tuesday.json --key TARGET_KEY --previous head-monday.json  # was the log only appended to?
+hum target prove ./target 12 > proof.json                                 # event 12 is in the log
+hum audit proof.json --key TARGET_KEY
+```
+
+`TARGET_KEY` is the public key `hum target init` printed. Whoever holds the Target's keys could rebuild a self-consistent ledger, but not one that extends a head someone else already kept.
+
 ## Use it from Python
 
 ```python
@@ -99,7 +128,7 @@ async def main():
     channel = await connect(device)                   # a new session each time
     await channel.send(b"hello")
     print(await channel.recv())
-    await channel.close()
+    await channel.sign_off()                          # or close(); sign_off lets the next connect resume
 
 asyncio.run(main())
 ```
@@ -117,7 +146,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does).
+The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does).
 
 ```
 hum/
@@ -128,8 +157,9 @@ hum/
   winding.py   the winding: proof, advance, first state at enrollment
   target.py    the Target: tokens, verification, fork detection, rate limiting
   source.py    the device side
-  ledger.py    devices, tokens, hash-chained event log (SQLite)
-  session.py   encrypted records
+  ledger.py    devices, tokens, checkpoints, event log: hash chain + Merkle tree (SQLite)
+  merkle.py    Merkle tree, proofs and signed heads (RFC 9162 construction)
+  session.py   encrypted records, checkpoint secrets
   net.py       TCP transport (asyncio)
   cli.py       the `hum` command
 tests/         attack and integration tests
@@ -138,7 +168,7 @@ examples/      demo.py
 
 ## Roadmap
 
-v0.2 TPM 2.0 anchor (done), Sign-off with checkpoint tokens, signed Merkle ledger · v0.3 attestation, secure elements, Rust SDK · v0.4 daemon API, metrics, Sentinel dashboard · v1.0 independent audit and formal model. Details in [SPEC.md](SPEC.md#12-roadmap).
+v0.2 (current) TPM 2.0 anchor, Sign-off with Checkpoint Tokens, signed Merkle ledger · v0.3 attestation, secure elements, Rust SDK · v0.4 daemon API, metrics, Sentinel dashboard · v1.0 independent audit and formal model. Details in [SPEC.md](SPEC.md#12-roadmap).
 
 ## License
 

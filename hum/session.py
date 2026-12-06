@@ -8,7 +8,7 @@ so a nonce is never reused under a key.
 """
 from __future__ import annotations
 
-from .crypto import get_suite, hkdf
+from .crypto import get_suite, hkdf, mac
 from .wire import Msg, ProtocolError, decode, encode
 
 MAX_RECORDS = 2 ** 48
@@ -17,7 +17,22 @@ RECORD_AAD = b"hum/1 record"
 
 def derive_keys(z: bytes, w_new: bytes, transcript_hash: bytes) -> dict:
     okm = hkdf(z + w_new, transcript_hash, b"session keys", 88)
-    return {"s2t_key": okm[0:32], "t2s_key": okm[32:64], "s2t_iv": okm[64:76], "t2s_iv": okm[76:88]}
+    return {"s2t_key": okm[0:32], "t2s_key": okm[32:64], "s2t_iv": okm[64:76], "t2s_iv": okm[76:88],
+            # Never used for encryption: the root of any Checkpoint Token issued at Sign-off.
+            "resumption_master": hkdf(z + w_new, transcript_hash, b"resumption master"),
+            "binding": transcript_hash}
+
+
+# ------------------------------------------------------------------ Sign-off and resumption
+def checkpoint_secret(resumption_master: bytes, ticket: bytes) -> bytes:
+    """The secret behind a Checkpoint Token. Both ends derive it from the session; it never
+    travels."""
+    return hkdf(resumption_master, ticket, b"checkpoint secret")
+
+
+def resumption_binder(secret: bytes, transcript_hash: bytes) -> bytes:
+    """In a resumed session this MAC takes the place of the device's signature."""
+    return mac(hkdf(secret, b"", b"resumption binder"), transcript_hash)
 
 
 class Session:
@@ -31,6 +46,10 @@ class Session:
             self._recv, self._recv_iv = aead(keys["s2t_key"]), keys["s2t_iv"]
         self.device_id = device_id
         self.k = k                    # the winding count this session was opened at
+        self.suite = suite_id
+        self.binding = keys["binding"]                      # final handshake transcript hash
+        self.resumption_master = keys["resumption_master"]
+        self.resumed = False          # opened from a Checkpoint Token instead of a signature
         self._send_seq = 0
         self._recv_seq = 0
         self.closed = False

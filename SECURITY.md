@@ -2,7 +2,7 @@
 
 ## Status
 
-Hum v0.1 is a **pre-release reference implementation that has not been independently audited.** It is built only from standard cryptographic primitives (via the `cryptography` package) and is tested against the attacks listed below, but a new protocol needs outside review before anyone relies on it. Until v1.0 â€” which is gated on an independent audit and a formal model of the handshake â€” do not use Hum as the only protection for anything that matters.
+Hum v0.2 is a **pre-release reference implementation that has not been independently audited.** It is built only from standard cryptographic primitives (via the `cryptography` package) and is tested against the attacks listed below, but a new protocol needs outside review before anyone relies on it. Until v1.0 â€” which is gated on an independent audit and a formal model of the handshake â€” do not use Hum as the only protection for anything that matters.
 
 ## Reporting a vulnerability
 
@@ -19,7 +19,7 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 
 **Trusted:** the Target, its identity key (`target.key`, or the TPM holding `target.tpmkey`) and ledger key (`ledger.key`); the private delivery of each enrollment bundle to its device; the device's anchor while the device is running genuine software.
 
-## What Hum v0.1 provides (each covered by tests in `tests/`)
+## What Hum v0.2 provides (each covered by tests in `tests/`)
 
 - **Mutual authentication.** A device proves its enrolled key; the Target proves the key the device pinned at enrollment. Impostors on either side are refused.
 - **No man-in-the-middle, no replay.** Both parties sign a transcript that includes both fresh key shares and nonces.
@@ -28,11 +28,12 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **Recovery from lost acknowledgments and crashes,** without opening a path for clones (the signed RETRY flag).
 - **No downgrade.** The cipher suite is fixed at enrollment.
 - **No lockout by others.** An attacker can't get a device quarantined without its key, and failed attempts are rate-limited per network address, never per device.
-- **Tamper-evident log.** The ledger's events form a hash chain; editing past events breaks it.
+- **Tamper-evident, auditable log.** The ledger's events form a hash chain and a Merkle tree (as in Certificate Transparency). The Target signs tree heads; inclusion and consistency proofs let an outside auditor holding only the Target's public key confirm an event is logged and that the log was only ever appended to, even if whoever runs the Target rewrites it later.
+- **Resumption that weakens nothing else.** A Checkpoint Token from Sign-off lets the next connection skip the device's signature only. The Target still signs, the key exchange is fresh, the winding turns and is checked as usual, and the token is single-use, expires, and is revoked by any other session. A copy holding the token is caught as a fork.
 - **Secrets encrypted at rest** on the Target (winding states, enrollment tokens).
 - **Identity keys that can't be copied,** with the TPM 2.0 anchor: the key is generated inside the TPM as non-exportable, and a copy of the device's files can't sign anywhere else (tested against the swtpm software TPM).
 
-## Limitations (what v0.1 does not do)
+## Limitations (what v0.2 does not do)
 
 - **Software anchors can be copied.** With a key file, anyone who reads the device's storage holds its identity. Hum then *detects* the copy, but only once both copies have been used: a clone can authenticate until the original next connects (or, if the clone went first, until the clone's history is contradicted). The TPM 2.0 anchor stops copying outright; use it wherever a device has a TPM.
 - **The Target can't tell which copy is genuine** after a fork. It quarantines the identity; an operator decides.
@@ -46,12 +47,15 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **Authentication isn't post-quantum.** Suite 3 protects session confidentiality against a future quantum computer; signatures are still Ed25519 / P-256.
 - **Denial of service by the network** (dropping traffic) can't be prevented by any protocol. Refused attempts are logged, so a large distributed flood grows the ledger.
 - **Enrollment depends on the bundle staying secret** until it's used (single use, 24 hours by default).
-- **Not yet implemented:** secure element anchors, Sign-off and session resumption, signed Merkle ledger heads, attestation, TPM access on Windows.
+- **A Checkpoint Token is a bearer secret** until it is used or expires (24 hours by default). With a software anchor it is stored next to the key file, which exposes nothing new; with a TPM anchor it is held in memory only, so a TPM device resumes only within one running process.
+- **The log protects history only as far as signed heads travel.** Someone holding the Target's keys can rebuild a self-consistent ledger; what exposes it is a head an auditor saved earlier. Have something outside the Target collect heads regularly (`hum target head`, checked with `hum audit`).
+- **Not yet implemented:** secure element anchors, attestation, TPM access on Windows.
 
 ## Operating a Target safely
 
 - Keep `target.key` and `ledger.key` readable only by the Target's user, and back them up together with `ledger.sqlite`. Without `ledger.key` the stored winding states can't be read and every device must enroll again.
 - Deliver each enrollment bundle privately, and only to the device it's for; issue a fresh one per device.
 - Run `hum target log --verify` regularly, and treat a `fork detected` event as a security incident: find the copy before releasing the identity.
+- Keep signed ledger heads somewhere the Target's operators can't edit, and check each new one against the last with `hum target head --since LAST.json` and `hum audit`.
 - Enroll devices with `--anchor tpm` wherever they have a TPM 2.0, especially in places where someone could open them. Run `hum tpm check` on the device first.
 - For regulated environments, use suite 2 (FIPS-approved algorithms) on a FIPS-validated cryptographic module.
