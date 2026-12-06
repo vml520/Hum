@@ -4,7 +4,7 @@
 
 See README.md for an overview, SPEC.md for the protocol, SECURITY.md for the threat model.
 """
-__version__ = "0.2.0"
+__version__ = "0.3.0.dev0"
 
 from . import merkle
 from .anchors import SoftwareAnchor, TpmAnchor

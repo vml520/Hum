@@ -8,8 +8,11 @@
     hum target release DIR DEVICE_ID
     hum target head DIR [--since HEAD.json]          sign the ledger's Merkle tree head
     hum target prove DIR SEQ                         inclusion proof for one event
+    hum target transfer DIR DEVICE_ID [--note TEXT]  close an identity for a new owner; print its history
+    hum target import-history DIR DEVICE_ID FILE --key PREVIOUS_TARGET_KEY
 
     hum source enroll DIR BUNDLE [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
+                                 [--replaces OLD_DIR]   new owner: new key, linked to the old one
     hum source send DIR MESSAGE... [--full]
     hum source status DIR
 
@@ -101,6 +104,12 @@ def target_devices(a):
         cp = t.ledger.get_checkpoint(d.id)
         if d.status == ACTIVE and cp and cp["k"] == d.k and cp["expires"] > time.time():
             status, note = "suspended", f"signed off; can resume until {_when(cp['expires'])}"
+        succ = t.ledger.get_succession(d.id)
+        if succ:
+            h = succ["history"]
+            line = f"replaces {succ['prev_id'][:12]}…; " + (
+                f"history from Target {h['from_target']}: {_history_text(h)}" if h else "no history imported")
+            note = f"{note}\n{'':34} {line}" if note else line
         print(f"{d.id:34} {status:12} {d.k:>7}  {KEY_TYPE_NAMES[d.key_type]:8} {d.suite:<6} {_when(d.last_seen)}"
               + (f"\n{'':34} {note}" if note else ""))
 
@@ -190,9 +199,32 @@ def audit(a):
         ok = merkle.verify_inclusion(leaf, int(e["seq"]) - 1, int(head["size"]), [bytes.fromhex(x) for x in doc["proof"]],
                                      bytes.fromhex(head["root"]))
         checks.append((ok, f"event {e['seq']} ({e['kind']}) is in the log"))
+        if e["kind"] == "transferred" and ok:
+            print(f"History of device {e['device'][:12]}…: {_history_text(json.loads(e['detail']))}")
     for ok, text in checks:
         print(f"{'OK  ' if ok else 'FAIL'}  {text}")
     sys.exit(0 if checks and all(ok for ok, _ in checks) else 1)
+
+
+def _history_text(h: dict) -> str:
+    ev = h.get("events", {})
+    sessions = sum(n for kind, n in ev.items() if kind.startswith("session") or kind == "resumed")
+    return (f"{sessions} sessions, {ev.get('fork detected', 0)} forks, {ev.get('enrolled', 0)} enrollments, "
+            f"{h['status_before']} until transferred")
+
+
+def target_transfer(a):
+    cert = Target.open(a.dir).transfer(a.device_id, a.note)
+    print(json.dumps(cert, indent=2))
+    print(f"\nIdentity {a.device_id[:12]}… is closed here. Give this history certificate and this Target's public key"
+          "\nto the new owner. The device then enrolls with them using:  hum source enroll NEW_DIR BUNDLE --replaces DIR",
+          file=sys.stderr)
+
+
+def target_import_history(a):
+    h = Target.open(a.dir).import_history(a.device_id, _read_json(a.file), bytes.fromhex(a.key))
+    print(f"History verified and attached to {a.device_id[:12]}… (previously {h['previous_device'][:12]}…):")
+    print(f"  {_history_text(h)}; first seen {_when(h['first_seen'])}, transferred {_when(h['transferred'])}")
 
 
 def target_release(a):
@@ -202,14 +234,18 @@ def target_release(a):
 
 # ------------------------------------------------------------------ source commands
 def source_enroll(a):
+    old = Device.load(a.replaces) if a.replaces else None
     dev, token = Device.create(a.dir, a.bundle, _key_type(a), a.anchor, a.tpm)
 
     async def main():
-        ch = await enroll(dev, token)
+        ch = await enroll(dev, token, replaces=old)
         await ch.close()
 
     asyncio.run(main())
     print(f"Enrolled device {dev.id} with {dev.state['target']['address']}.")
+    if old:
+        old.retire()
+        print(f"It replaces {old.id}, whose key signed once to link the two and has now been destroyed.")
     if dev.anchor.kind == "tpm":
         print(f"Its identity key is inside the TPM at {dev.anchor.tpm} and cannot be copied.")
 
@@ -284,10 +320,19 @@ def main(argv=None):
     c.set_defaults(fn=target_head)
     c = t.add_parser("prove", help="print an inclusion proof for one event")
     c.add_argument("dir"); c.add_argument("seq", type=int); c.set_defaults(fn=target_prove)
+    c = t.add_parser("transfer", help="close an identity for a change of owner and print its history certificate")
+    c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("--note", default="")
+    c.set_defaults(fn=target_transfer)
+    c = t.add_parser("import-history", help="verify a previous owner's history certificate for a device")
+    c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("file")
+    c.add_argument("--key", required=True, help="the previous owner's Target public key (hex)")
+    c.set_defaults(fn=target_import_history)
 
     s = sub.add_parser("source", help="enroll and run a device").add_subparsers(dest="cmd", required=True)
     c = s.add_parser("enroll", help="enroll with a bundle from the Target")
-    c.add_argument("dir"); c.add_argument("bundle"); _anchor_args(c); c.set_defaults(fn=source_enroll)
+    c.add_argument("dir"); c.add_argument("bundle"); _anchor_args(c)
+    c.add_argument("--replaces", metavar="OLD_DIR", help="the identity this one succeeds (e.g. under a previous owner)")
+    c.set_defaults(fn=source_enroll)
     c = s.add_parser("send", help="authenticate and send a message")
     c.add_argument("dir"); c.add_argument("message", nargs="+")
     c.add_argument("--full", action="store_true", help="authenticate in full: don't resume, don't sign off")

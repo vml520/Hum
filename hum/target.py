@@ -21,6 +21,13 @@ connection can then resume: a MAC with that secret takes the place of the device
 fresh, and the winding turns and is checked exactly as in a full session. A checkpoint is
 single-use, expires (Policy.checkpoint_lifetime), and only works from the winding count it was
 issued at, so any other session, a fork, a release or a re-enrollment revokes it.
+
+Change of owner. transfer() closes an identity and returns a history certificate: the
+"transferred" ledger event (key, status, counts of every kind of event) with a signed Merkle
+head and an inclusion proof. The device then enrolls with its new owner under a brand-new key,
+and its old key signs once inside that enrollment (SUCCESSION_PROOF), proving both keys belong
+to one device. The new owner's Target records that link, and import_history() accepts the
+certificate only for the identity the device proved it held.
 """
 from __future__ import annotations
 
@@ -37,7 +44,7 @@ from . import merkle, winding
 from .anchors import anchor_exists, anchor_path, load_anchor, new_anchor, write_private
 from .crypto import (KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond, sha256,
                      load_public_key, mac_equal, sig_input, verify)
-from .ledger import ACTIVE, QUARANTINED, RELEASED, DeviceRecord, Ledger
+from .ledger import ACTIVE, QUARANTINED, RELEASED, TRANSFERRED, DeviceRecord, Ledger, event_leaf
 from .session import Session, checkpoint_secret, derive_keys, resumption_binder
 from .wire import FLAG_RETRY, REJECT_DENIED, REJECT_RETRY_LATER, Msg, ProtocolError, decode, encode
 
@@ -153,6 +160,62 @@ class Target:
         body = encode(Msg.CHECKPOINT, ticket=ticket, k=session.k, expires=expires, sig=b"")
         sig = self.anchor.sign(checkpoint_sig_input(session.binding, body))
         return encode(Msg.CHECKPOINT, ticket=ticket, k=session.k, expires=expires, sig=sig)
+
+    # -------------------------------------------------------------- change of owner
+    def transfer(self, did: str, note: str = "") -> dict:
+        """Close an identity for a change of owner and return its history certificate."""
+        with self.ledger.transaction():
+            d = self.ledger.get_device(did)
+            if not d:
+                raise KeyError(did)
+            hist = self.ledger.history_of(did)
+            detail = {"public_key": d.pub.hex(), "key_type": KEY_TYPE_NAMES[d.key_type], "status_before": d.status,
+                      "winding": d.k, "first_seen": hist["first_seen"], "last_seen": hist["last_seen"],
+                      "events": hist["events"], "note": note}
+            d.status, d.note = TRANSFERRED, note or "transferred to a new owner"
+            self.ledger.put_device(d)
+            self.ledger.drop_checkpoint(did)
+            self.ledger.log("transferred", did, detail)
+            seq = self.ledger.db.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+        head = self.sign_head()
+        return {"hum_history": 1, "event": self.ledger.event(seq), "head": head,
+                "proof": [h.hex() for h in self.ledger.inclusion_proof(seq, head["size"])]}
+
+    def import_history(self, did: str, certificate: dict, previous_target_key: bytes) -> dict:
+        """Attach a history certificate from a device's previous owner to the identity that
+        replaced it here. Checked with nothing but the previous owner's Target public key."""
+        head, e = certificate["head"], certificate["event"]
+        if bytes.fromhex(head["target_key"]) != previous_target_key:
+            raise ValueError("the certificate is not from the Target with that key")
+        root = bytes.fromhex(head["root"])
+        if not merkle.verify_head(int(head["target_key_type"]), previous_target_key, int(head["size"]),
+                                  int(head["timestamp"]), root, base64.b64decode(head["signature"])):
+            raise ValueError("the certificate's signed head does not verify")
+        leaf = merkle.leaf_hash(event_leaf(int(e["seq"]), e["ts"], e["device"], e["kind"], e["detail"]))
+        if not merkle.verify_inclusion(leaf, int(e["seq"]) - 1, int(head["size"]),
+                                       [bytes.fromhex(x) for x in certificate["proof"]], root):
+            raise ValueError("the transfer event is not in the previous owner's signed log")
+        if e["kind"] != "transferred":
+            raise ValueError("not a transfer certificate")
+        detail = json.loads(e["detail"])
+        key_type = {v: k for k, v in KEY_TYPE_NAMES.items()}[detail["key_type"]]
+        old_pub = bytes.fromhex(detail["public_key"])
+        if device_id(key_type, old_pub).hex() != e["device"]:
+            raise ValueError("the certificate's key does not match its device ID")
+        succ = self.ledger.get_succession(did)
+        if succ is None:
+            raise ValueError("this device never proved it held a previous key (enroll it with --replaces)")
+        if (succ["prev_key_type"], succ["prev_pub"]) != (key_type, old_pub):
+            raise ValueError("this device replaced a different identity than the certificate describes")
+        history = dict(detail, previous_device=e["device"], transferred=float(e["ts"]),
+                       from_target=sha256(previous_target_key).hex()[:16],
+                       head={"size": head["size"], "root": head["root"], "timestamp": head["timestamp"]})
+        with self.ledger.transaction():
+            self.ledger.set_history(did, history)
+            self.ledger.log("history imported", did, {
+                "previous_device": e["device"], "from_target": history["from_target"],
+                "status_before": detail["status_before"], "events": detail["events"]})
+        return history
 
     # -------------------------------------------------------------- signed ledger heads
     def sign_head(self) -> dict:
@@ -281,6 +344,10 @@ class TargetHandshake:
         if mtype == Msg.PROOF:
             th_mac = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=bytes(32)))
             th_sig = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=f["mac"]))
+        elif mtype == Msg.SUCCESSION_PROOF:
+            prev = {"prev_key_type": f["prev_key_type"], "prev_pub": f["prev_pub"]}
+            th_mac = self.transcript.peek(encode(mtype, sig=b"", mac=bytes(32), prev_sig=b"", **prev))
+            th_sig = self.transcript.peek(encode(mtype, sig=b"", mac=f["mac"], prev_sig=f["prev_sig"], **prev))
         elif mtype == Msg.RESUME_PROOF:
             th_mac = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], binder=bytes(32), mac=bytes(32)))
             th_sig = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], binder=bytes(32), mac=f["mac"]))
@@ -401,13 +468,26 @@ class TargetHandshake:
             return self._reject(str(e), self.did)
 
     def _enroll_proof(self, data: bytes):
-        mtype, f = decode(data, Msg.ENROLL_PROOF)
+        mtype, f = decode(data, (Msg.ENROLL_PROOF, Msg.SUCCESSION_PROOF))
         th, th_sig = self._proof_th(mtype, f)
         h = self.hello_fields
         if not verify(h["key_type"], h["device_pub"], f["sig"], sig_input(b"device enrollment", th_sig)):
             return self._reject("bad device signature", self.did), None
         if not mac_equal(f["mac"], winding.token_proof(self.token, th)):
             return self._reject("bad enrollment token proof", self.did), None
+        prev_id = None
+        if mtype == Msg.SUCCESSION_PROOF:
+            # The key being replaced signed this enrollment too: one device holds both keys.
+            th_prev = self.transcript.peek(encode(mtype, sig=b"", mac=f["mac"], prev_key_type=f["prev_key_type"],
+                                                  prev_pub=f["prev_pub"], prev_sig=b""))
+            try:
+                load_public_key(f["prev_key_type"], f["prev_pub"])
+            except ProtocolError:
+                return self._reject("invalid previous public key", self.did), None
+            prev_id = device_id(f["prev_key_type"], f["prev_pub"]).hex()
+            if prev_id == self.did or not verify(f["prev_key_type"], f["prev_pub"], f["prev_sig"],
+                                                 sig_input(b"device succession", th_prev)):
+                return self._reject("bad succession signature", self.did), None
         th3 = self.transcript.absorb(data)
         w0 = winding.enrollment(self.token, self.z, th3)
         with self.t.ledger.transaction():
@@ -419,6 +499,16 @@ class TargetHandshake:
                                                   0, w0, None, None, False, self.tid, now, now, 0, None))
             self.t.ledger.drop_checkpoint(self.did)
             self.t.ledger.use_token(self.tid, self.did)
-            self.t.ledger.log("enrolled", self.did, {"key_type": KEY_TYPE_NAMES[h["key_type"]], "suite": self.suite,
-                                                    "token": self.tid[:8], "peer": self.peer})
+            detail = {"key_type": KEY_TYPE_NAMES[h["key_type"]], "suite": self.suite, "token": self.tid[:8],
+                      "peer": self.peer}
+            if prev_id:
+                detail["replaces"] = prev_id
+                self.t.ledger.put_succession(self.did, prev_id, f["prev_key_type"], f["prev_pub"])
+                old = self.t.ledger.get_device(prev_id)
+                if old and old.status == ACTIVE:        # a key rotation with the same owner
+                    old.status, old.note = RELEASED, f"replaced by {self.did}"
+                    self.t.ledger.put_device(old)
+                    self.t.ledger.drop_checkpoint(prev_id)
+                    self.t.ledger.log("released", prev_id, {"reason": old.note})
+            self.t.ledger.log("enrolled", self.did, detail)
         return self._ack(0, w0)

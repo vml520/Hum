@@ -118,6 +118,7 @@ Every message is `"HUM" ‖ version (1) ‖ type (1) ‖ fields`, with a fixed f
 | 9 | RESUME | suite, device_id (16), ticket (16), eph, nonce (32) |
 | 10 | RESUME_PROOF | k (u64), flags (u8), binder (32), mac (32) |
 | 11 | CHECKPOINT (Checkpoint Token, sent inside the session) | ticket (16), k (u64), expires (u64, Unix seconds), sig |
+| 12 | SUCCESSION_PROOF (in place of ENROLL_PROOF) | sig, mac (32), prev_key_type (u8), prev_pub, prev_sig |
 
 Inside the encrypted channel each record's plaintext starts with a type byte: 0 data, 1 close, 2 Sign-off request (device → Target), 3 checkpoint (Target → device).
 
@@ -236,6 +237,17 @@ Every ledger event is a leaf of a Merkle tree built exactly as in Certificate Tr
 
 The hash chain and Merkle tree make the ledger self-checking (`hum target log --verify`). Signed heads kept *outside* the Target are what make history unchangeable: whoever holds the Target's keys could rebuild a consistent ledger, but not one that extends a head an auditor already holds.
 
+### 5.12 Change of Owner
+A device that changes hands always gets a brand-new identity key, generated on the device as it enrolls with the new owner, so the previous owner never sees it. What carries over is the device's verifiable history.
+
+1. **The previous owner closes the identity:** `hum target transfer`. The device's status becomes `transferred` (refused from then on) and a `transferred` event is logged with the device's public key, its status at that moment, its winding count, first and last seen, and a count of every kind of event (sessions, resumptions, refusals, forks, enrollments). The output, a **history certificate**, is that event plus a signed Merkle head and its inclusion proof (§5.11).
+2. **The device enrolls with the new owner, replacing the old identity:** `hum source enroll NEW_DIR BUNDLE --replaces OLD_DIR`. ENROLL_PROOF becomes SUCCESSION_PROOF. The token MAC is computed first; then the **old** key signs `sig_input("device succession", TH_prev)`, a transcript that already holds the new public key (from ENROLL_HELLO), the token MAC and the old public key; then the **new** key signs everything, including the old key's signature. The Target verifies all three and records the link. The old key is then destroyed on the device (overwritten and deleted; for a TPM anchor, its key blob).
+3. **The new owner attaches the history:** `hum target import-history DIR DEVICE_ID FILE --key PREVIOUS_TARGET_KEY`. It is accepted only if the head's signature verifies under the previous owner's Target key (obtained from them directly), the event is in that signed log, it is a `transferred` event whose key matches its device ID, and that key is exactly the one this device proved it held in step 2. It is logged as `history imported`.
+
+The same succession within one owner is **key rotation**: if the replaced identity is active in the same ledger, it is released ("replaced by …") as the new one enrolls.
+
+What a history certificate proves: that the previous owner's Target recorded this history for this key in its append-only log (auditable against heads others hold, §5.11), and that the device now enrolling held that key. It cannot prove the previous owner logged everything truthfully; that remains their signed statement. With a software anchor the succession proves possession of the old key file; with a TPM anchor, of the old key in that TPM.
+
 ---
 
 ## 6. SECURITY PROPERTIES
@@ -287,6 +299,7 @@ See `SECURITY.md` for the full threat model and limitations.
 | `hum` CLI — `target init / token / serve / devices / log / release / head / prove`, `source enroll / send / status`, `audit` | **v0.1–v0.2** |
 | Sign-off with Checkpoint Tokens and resumption | **v0.2** |
 | Merkle ledger with signed heads, inclusion and consistency proofs, offline audit | **v0.2** |
+| Change of owner: history certificates and succession proofs (`target transfer`, `target import-history`, `source enroll --replaces`); key rotation | **main (after v0.2.0)** |
 | TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
 | Secure element anchors (e.g. ATECC608, SE050) | planned v0.3 |
 | Rust crate, C FFI for embedded | planned |
@@ -334,7 +347,7 @@ Resumption removes exactly one thing, the device's signature, so it matters in p
 
 **v0.1** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
 **v0.2 (current)** — TPM 2.0 anchor; Sign-off with Checkpoint Tokens and resumption; Merkle ledger with signed heads and offline audit
-**v0.3** — Device attestation (TPM quotes); secure element anchors; Rust SDK
+**v0.3** — Change of owner with history certificates (done, on main); device attestation (TPM quotes); secure element anchors; Rust SDK
 **v0.4** — Target daemon API, metrics, Sentinel dashboard
 **v1.0** — Independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen
 

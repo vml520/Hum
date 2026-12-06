@@ -184,9 +184,11 @@ async def _handshake(device: Device, hs, address: Optional[str]) -> Channel:
     return Channel(reader, writer, session, device)
 
 
-async def enroll(device: Device, token_info: dict, address: Optional[str] = None) -> Channel:
-    """Enrollment: register this device with its Target. Returns the first session."""
-    return await _handshake(device, device.enroll_handshake(token_info), address)
+async def enroll(device: Device, token_info: dict, address: Optional[str] = None, replaces=None) -> Channel:
+    """Enrollment: register this device with its Target. Returns the first session.
+    replaces: the Device (or anchor) of the identity this one succeeds, e.g. under a previous
+    owner; its key signs once to link the two. Retire it afterwards."""
+    return await _handshake(device, device.enroll_handshake(token_info, replaces), address)
 
 
 async def connect(device: Device, address: Optional[str] = None, resume: bool = True) -> Channel:

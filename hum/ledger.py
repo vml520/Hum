@@ -45,13 +45,16 @@ CREATE TABLE IF NOT EXISTS merkle(
   level INTEGER NOT NULL, idx INTEGER NOT NULL, hash BLOB NOT NULL, PRIMARY KEY(level, idx));
 CREATE TABLE IF NOT EXISTS heads(
   size INTEGER NOT NULL, ts INTEGER NOT NULL, root BLOB NOT NULL, sig BLOB NOT NULL, PRIMARY KEY(size, ts));
+CREATE TABLE IF NOT EXISTS successions(
+  device TEXT PRIMARY KEY, prev_id TEXT NOT NULL, prev_key_type INTEGER NOT NULL, prev_pub BLOB NOT NULL,
+  history TEXT);
 CREATE TABLE IF NOT EXISTS checkpoints(
   device TEXT PRIMARY KEY, ticket TEXT NOT NULL, secret BLOB NOT NULL, k INTEGER NOT NULL,
   expires REAL NOT NULL, created REAL NOT NULL);
 """
 CHAIN_START = "0" * 64
 
-ACTIVE, QUARANTINED, RELEASED = "active", "quarantined", "released"
+ACTIVE, QUARANTINED, RELEASED, TRANSFERRED = "active", "quarantined", "released", "transferred"
 
 
 @dataclass
@@ -135,6 +138,29 @@ class Ledger:
 
     def devices(self) -> list:
         return [self.get_device(r[0]) for r in self.db.execute("SELECT id FROM devices ORDER BY created")]
+
+    # -------------------------------------------------------------- succession (change of owner)
+    def put_succession(self, did: str, prev_id: str, prev_key_type: int, prev_pub: bytes) -> None:
+        self.db.execute("INSERT OR REPLACE INTO successions(device, prev_id, prev_key_type, prev_pub, history) "
+                        "VALUES(?,?,?,?,NULL)", (did, prev_id, prev_key_type, prev_pub))
+
+    def get_succession(self, did: str) -> Optional[dict]:
+        row = self.db.execute("SELECT prev_id, prev_key_type, prev_pub, history FROM successions WHERE device=?",
+                              (did,)).fetchone()
+        if not row:
+            return None
+        return {"prev_id": row[0], "prev_key_type": row[1], "prev_pub": row[2],
+                "history": json.loads(row[3]) if row[3] else None}
+
+    def set_history(self, did: str, history: dict) -> None:
+        self.db.execute("UPDATE successions SET history=? WHERE device=?",
+                        (json.dumps(history, sort_keys=True), did))
+
+    def history_of(self, did: str) -> dict:
+        """Counts of each kind of event for one device, and when it was first and last seen."""
+        counts = dict(self.db.execute("SELECT kind, COUNT(*) FROM events WHERE device=? GROUP BY kind", (did,)))
+        first, last = self.db.execute("SELECT MIN(ts), MAX(ts) FROM events WHERE device=?", (did,)).fetchone()
+        return {"events": counts, "first_seen": first, "last_seen": last}
 
     # -------------------------------------------------------------- checkpoints (Sign-off)
     def put_checkpoint(self, did: str, ticket: bytes, secret: bytes, k: int, expires: float) -> None:

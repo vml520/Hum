@@ -235,8 +235,38 @@ class Device:
         return was
 
     # -------------------------------------------------------------- handshakes
-    def enroll_handshake(self, token_info: dict) -> "SourceHandshake":
-        return SourceHandshake(self, "enrollment", token_info)
+    def enroll_handshake(self, token_info: dict, replaces=None) -> "SourceHandshake":
+        """Enrollment. `replaces`: the anchor (or Device) of an identity this device held before,
+        e.g. under a previous owner. Its key signs once, inside this enrollment, to prove this
+        new identity belongs to the same device; afterwards call retire() on the old Device."""
+        if isinstance(replaces, Device):
+            replaces = replaces.anchor
+        hs = SourceHandshake(self, "enrollment", token_info)
+        hs.predecessor = replaces
+        return hs
+
+    def retire(self) -> None:
+        """Destroy this identity on the device: its key file (or TPM key blob) and its state.
+        Use after it has been replaced (see enroll_handshake) or released by its Target."""
+        lock = _HandshakeLock(self.dir)
+        lock.acquire()
+        try:
+            for name in ("device.key", "device.tpmkey", "device.json"):
+                path = self.dir / name
+                if path.exists():
+                    size = path.stat().st_size
+                    with open(path, "r+b") as f:           # overwrite before unlinking (best effort)
+                        f.write(os.urandom(size))
+                        f.flush()
+                        os.fsync(f.fileno())
+                    path.unlink()
+            self._checkpoint = None
+        finally:
+            lock.release()
+            try:
+                (self.dir / ".handshake.lock").unlink()
+            except OSError:
+                pass
 
     def session_handshake(self) -> "SourceHandshake":
         if not self.winding:
@@ -268,6 +298,7 @@ class SourceHandshake:
 
     def __init__(self, device: Device, mode: str, token_info: Optional[dict] = None):
         self.dev, self.mode, self.token_info = device, mode, token_info
+        self.predecessor = None       # anchor of the identity this enrollment replaces, if any
         self.state = "start"
         self._lock = _HandshakeLock(device.dir)
 
@@ -338,7 +369,20 @@ class SourceHandshake:
         self.z = kx_finish(self.dev.suite, self.kx, f["eph"])
         # The MAC is computed first and the signature then covers it, so nobody on the network
         # can alter the MAC without breaking the signature.
-        if self.mode == "enrollment":
+        if self.mode == "enrollment" and self.predecessor is not None:
+            # The old key signs this transcript (which holds the new key and the token MAC), then
+            # the new key signs everything including that: "the holder of the old key is the
+            # holder of the new one, in this very enrollment".
+            old = self.predecessor
+            prev = {"prev_key_type": old.key_type, "prev_pub": old.public_bytes()}
+            th_mac = self.transcript.peek(encode(Msg.SUCCESSION_PROOF, sig=b"", mac=bytes(32), prev_sig=b"", **prev))
+            m = winding.token_proof(self.token_info["token"], th_mac)
+            th_prev = self.transcript.peek(encode(Msg.SUCCESSION_PROOF, sig=b"", mac=m, prev_sig=b"", **prev))
+            prev_sig = old.sign(sig_input(b"device succession", th_prev))
+            th_sig = self.transcript.peek(encode(Msg.SUCCESSION_PROOF, sig=b"", mac=m, prev_sig=prev_sig, **prev))
+            msg = encode(Msg.SUCCESSION_PROOF, sig=self.dev.anchor.sign(sig_input(b"device enrollment", th_sig)),
+                         mac=m, prev_sig=prev_sig, **prev)
+        elif self.mode == "enrollment":
             th_mac = self.transcript.peek(encode(Msg.ENROLL_PROOF, sig=b"", mac=bytes(32)))
             m = winding.token_proof(self.token_info["token"], th_mac)
             th_sig = self.transcript.peek(encode(Msg.ENROLL_PROOF, sig=b"", mac=m))

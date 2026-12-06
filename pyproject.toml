@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "hum-protocol"
-version = "0.2.0"
+version = "0.3.0.dev0"
 description = "Hum: identity and trust for headless networks, built only from vetted cryptography"
 readme = "README.md"
 license = { text = "MIT" }

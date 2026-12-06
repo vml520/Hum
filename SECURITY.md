@@ -31,6 +31,7 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **Tamper-evident, auditable log.** The ledger's events form a hash chain and a Merkle tree (as in Certificate Transparency). The Target signs tree heads; inclusion and consistency proofs let an outside auditor holding only the Target's public key confirm an event is logged and that the log was only ever appended to, even if whoever runs the Target rewrites it later.
 - **Resumption that weakens nothing else.** A Checkpoint Token from Sign-off lets the next connection skip the device's signature only. The Target still signs, the key exchange is fresh, the winding turns and is checked as usual, and the token is single-use, expires, and is revoked by any other session. A copy holding the token is caught as a fork.
 - **Secrets encrypted at rest** on the Target (winding states, enrollment tokens).
+- **Change of owner without carrying over secrets.** A device gets a brand-new key for its new owner; its old key signs once to link the two and is then destroyed. The previous owner's signed history certificate is accepted only for the identity the device proved it held.
 - **Identity keys that can't be copied,** with the TPM 2.0 anchor: the key is generated inside the TPM as non-exportable, and a copy of the device's files can't sign anywhere else (tested against the swtpm software TPM).
 
 ## Limitations (what v0.2 does not do)
@@ -48,6 +49,7 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **Denial of service by the network** (dropping traffic) can't be prevented by any protocol. Refused attempts are logged, so a large distributed flood grows the ledger.
 - **Enrollment depends on the bundle staying secret** until it's used (single use, 24 hours by default).
 - **A Checkpoint Token is a bearer secret** until it is used or expires (24 hours by default). With a software anchor it is stored next to the key file, which exposes nothing new; with a TPM anchor it is held in memory only, so a TPM device resumes only within one running process.
+- **A history certificate is the previous owner's statement.** It proves what their Target recorded and committed to in its append-only log, not that they recorded everything. Get the previous owner's Target public key from them directly, not from the certificate.
 - **The log protects history only as far as signed heads travel.** Someone holding the Target's keys can rebuild a self-consistent ledger; what exposes it is a head an auditor saved earlier. Have something outside the Target collect heads regularly (`hum target head`, checked with `hum audit`).
 - **Not yet implemented:** secure element anchors, attestation, TPM access on Windows.
 

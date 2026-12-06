@@ -14,6 +14,7 @@ Hum lets unattended devices — sensors, gateways, edge nodes, autonomous agents
 - **Clone detection.** Each authentication turns the winding: `w(k+1) = HKDF(w(k), session secret, transcript)`. One identity with two histories is a *fork*; the Target quarantines it automatically.
 - **Survives the real world.** Lost acknowledgments, power loss mid-handshake and crashes recover without opening a path for clones.
 - **Sign-off and fast resumption.** A device can end a session with a signed Checkpoint Token and resume next time without signing, which helps devices whose hardware signs slowly.
+- **Change of owner.** A device that changes hands gets a brand-new key, while its old key vouches for it once, so the new owner can verify its history from the previous owner.
 - **An auditable ledger** of every enrollment, session, sign-off, refusal and fork: a hash chain and a Merkle tree with Target-signed heads, so outsiders can verify that history was only ever appended to.
 
 The full protocol is in [SPEC.md](SPEC.md).
@@ -106,6 +107,28 @@ hum audit proof.json --key TARGET_KEY
 ```
 
 `TARGET_KEY` is the public key `hum target init` printed. Whoever holds the Target's keys could rebuild a self-consistent ledger, but not one that extends a head someone else already kept.
+
+## Changing owners
+
+When a device changes hands, it gets a brand-new identity key under its new owner, and its history comes along as a certificate the new owner can check:
+
+```sh
+# Previous owner: close the identity and export its history
+hum target transfer ./target DEVICE_ID --note "sold" > history.json
+#   give the new owner history.json and this Target's public key
+
+# New owner: check the history (before buying, if you like)
+hum audit history.json --key PREVIOUS_TARGET_KEY
+
+# On the device, with the new owner's bundle: a new key; the old key signs once, then is destroyed
+hum source enroll ./device-new "$(cat bundle.txt)" --replaces ./device
+
+# New owner: attach the verified history to the new identity
+hum target import-history ./target NEW_DEVICE_ID history.json --key PREVIOUS_TARGET_KEY
+hum target devices ./target            # shows what it replaces: sessions, forks, status when transferred
+```
+
+The certificate is accepted only for the identity the device proved it held, and only if it is in the previous owner's signed log. The same `--replaces` with the same Target rotates a device's key; the old identity is released automatically.
 
 ## Use it from Python
 

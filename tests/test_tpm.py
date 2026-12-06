@@ -229,6 +229,26 @@ def test_tpm_device_keeps_its_checkpoint_in_memory_only(swtpm, tmp_path, monkeyp
     assert Device.load(tmp_path / "sensor").checkpoint is None   # a restart (or a copy) has no token
 
 
+def test_change_of_owner_with_tpm_keys(swtpm, tmp_path):
+    """The old TPM key signs the succession once; the new identity is a new key in the TPM, made
+    under the new owner; then the old key blob is destroyed."""
+    tpm = swtpm()
+    old, new = World(tmp_path / "old"), World(tmp_path / "new")
+    dev = tpm_device(old, tmp_path, "unit", tpm.tcti)
+    old.session(dev)
+    cert = old.target.transfer(dev.id)
+    bundle = new.target.issue_token(2, 1, "unit", "127.0.0.1:7300")
+    succ, token = Device.create(tmp_path / "unit-new", bundle, anchor="tpm", tpm=tpm.tcti)
+    run(succ.enroll_handshake(token, dev), new.target.handshake("10.0.0.2"))
+    assert succ.anchor.public_bytes() != dev.anchor.public_bytes()
+    dev.retire()
+    assert not (tmp_path / "unit" / "device.tpmkey").exists()
+    h = new.target.import_history(succ.id, cert, old.target.anchor.public_bytes())
+    assert h["events"]["session"] == 1 and h["key_type"] == "p256"
+    new.session(succ)
+    assert new.record(succ).k == 1
+
+
 def test_cli_with_tpm_anchors(swtpm, tmp_path):
     tpm = swtpm()
     env = dict(os.environ, PYTHONPATH=str(ROOT))

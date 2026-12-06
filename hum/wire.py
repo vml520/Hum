@@ -42,6 +42,7 @@ class Msg(IntEnum):
     RESUME = 9          # Source -> Target: resume from a Checkpoint Token (instead of HELLO)
     RESUME_PROOF = 10   # Source -> Target: winding count, checkpoint binder + winding MAC (no signature)
     CHECKPOINT = 11     # Target -> Source, inside the session at Sign-off: signed Checkpoint Token
+    SUCCESSION_PROOF = 12  # Source -> Target: ENROLL_PROOF plus a signature by the key this one replaces
 
 
 SCHEMA = {
@@ -58,6 +59,8 @@ SCHEMA = {
                  ("nonce", ("fixed", 32))),
     Msg.RESUME_PROOF: (("k", "u64"), ("flags", "u8"), ("binder", ("fixed", 32)), ("mac", ("fixed", 32))),
     Msg.CHECKPOINT: (("ticket", ("fixed", 16)), ("k", "u64"), ("expires", "u64"), ("sig", "var")),
+    Msg.SUCCESSION_PROOF: (("sig", "var"), ("mac", ("fixed", 32)), ("prev_key_type", "u8"), ("prev_pub", "var"),
+                           ("prev_sig", "var")),
 }
 
 # REJECT codes are deliberately coarse: a refused party learns nothing about why.
