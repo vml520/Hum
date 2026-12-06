@@ -374,8 +374,9 @@ def test_mqtt_through_a_tunnel(tmp_path):
     broker, pub, sub = _mosquitto()
     port = free_port()
     (tmp_path / "mosquitto.conf").write_text(f"listener {port} 127.0.0.1\nallow_anonymous true\npersistence false\n")
-    proc = subprocess.Popen([broker, "-c", str(tmp_path / "mosquitto.conf")], stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    log_file = open(tmp_path / "mosquitto.log", "w")
+    proc = subprocess.Popen([broker, "-v", "-c", str(tmp_path / "mosquitto.conf")], stdout=log_file,
+                            stderr=subprocess.STDOUT)
 
     async def main():
         rig = await Rig(tmp_path).start([f"mqtt=127.0.0.1:{port}"])
@@ -391,11 +392,17 @@ def test_mqtt_through_a_tunnel(tmp_path):
         await rig.stop()
         return out.decode().split("\n"), rig.kinds()
     try:
-        wait_port(port)
+        try:
+            wait_port(port)
+        except AssertionError:
+            log_file.flush()
+            raise AssertionError(f"mosquitto ({broker}) did not start, exit code {proc.poll()}:\n"
+                                 + (tmp_path / "mosquitto.log").read_text())
         lines, kinds = asyncio.run(main())
     finally:
         proc.terminate()
         proc.wait(10)
+        log_file.close()
     assert sorted(x for x in lines if x) == ["sensors/unit/0 20.5", "sensors/unit/1 21.5", "sensors/unit/2 22.5"]
     assert kinds.count("resumed") >= 2
 

@@ -21,7 +21,7 @@ jobs:
             brew install swtpm mosquitto
           fi
       - run: pip install -e ".[test]"
-      - run: pytest -q
+      - run: pytest -q --durations=12
         env:
           HUM_REQUIRE_SWTPM: "1"
           HUM_REQUIRE_MOSQUITTO: "1"
