@@ -57,7 +57,7 @@ To authenticate, a device proves both: a **signature** with its identity key, an
 
 ### 4.1 The Source (Incarnate Vessel)
 - **Form:** a headless device, VM or service.
-- **Anchor:** v0.1 ships a software anchor (key file). TPM 2.0 and secure elements plug into the same interface (v0.2–v0.3).
+- **Anchor:** a software anchor (key file), or a TPM 2.0 anchor (v0.2): the key is generated inside the TPM and never leaves it (§5.10). Secure elements plug into the same interface (v0.3).
 - **Role:** holds its identity key and winding state; proves itself to the Target.
 - **Language:** Python reference implementation (v0.1); Rust crate and C bindings planned.
 
@@ -185,6 +185,21 @@ The ledger keeps each device's current winding `(k, w)` and the previous one. A 
 
 A fork quarantines the identity: both copies are refused until an operator releases it and the device enrolls again with a new token. The Target can tell that a copy exists, not which device is genuine.
 
+### 5.10 Anchors
+An anchor holds an identity key and signs on request; nothing else in Hum ever sees the private key. Devices and Targets can use either kind.
+
+| Anchor | Key | File | Can the identity be copied? |
+|---|---|---|---|
+| Software | Ed25519 or ECDSA P-256 | `device.key` / `target.key` (PKCS#8, mode 0600) | Yes, by anyone who can read the file; the winding then detects the copy (§5.9) |
+| TPM 2.0 (v0.2) | ECDSA P-256 | `device.tpmkey` / `target.tpmkey` | No: the file holds a blob that only the TPM that made it can load |
+
+**The TPM 2.0 anchor:**
+- **Key.** Created with `TPM2_Create` from a fixed template: ECC NIST P-256, nameAlg SHA-256, scheme ECDSA with SHA-256, attributes `fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA | sign`, with an empty authorization value and no policy. The TPM generates the private key and will never export it. Hum stores the key's public area and the private area the TPM encrypted for itself, and refuses to use any key whose attributes differ.
+- **Parent.** By default, a storage key re-derived with `TPM2_CreatePrimary` from the TPM's owner hierarchy whenever it's needed (ECC P-256, AES-128-CFB, `restricted | decrypt | fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA`). It comes out the same every time on the same TPM and exists on no other. A persistent storage key (e.g. handle `0x81000001`) can be used instead, which needs no owner authorization.
+- **Signing.** Hum hashes the data to be signed with SHA-256, loads the key, and calls `TPM2_Sign` (ECDSA, SHA-256, null ticket). Every signature is verified against the public key before use, and every transient object is flushed afterwards.
+- **Interface.** A small command client (`hum/tpm.py`, standard library only) sends TPM 2.0 commands through the Linux kernel's resource manager (`/dev/tpmrm0`), or to the swtpm software TPM over TCP or a Unix socket. No secret crosses the interface (empty authorization, signing only), so commands use a password session without parameter encryption.
+- **Limits.** The Target can't yet verify that a device's key really is in a TPM: that needs attestation (v0.3). Clearing the TPM destroys its owner hierarchy seed and with it the identity, so the device must enroll again. swtpm keeps its state in a file, so a copied swtpm state copies the "TPM": it is for testing only.
+
 ---
 
 ## 6. SECURITY PROPERTIES
@@ -193,7 +208,7 @@ A fork quarantines the identity: both copies are refused until an operator relea
 
 | Threat | Mitigation | Status |
 |---|---|---|
-| **Key extraction** | Hardware anchors keep the private key non-exportable | TPM / secure element anchors planned (v0.2–v0.3); a software anchor can be copied |
+| **Key extraction** | Hardware anchors keep the private key non-exportable | TPM 2.0 anchor tested against swtpm: a copied key file can't sign with any other TPM. Secure elements planned (v0.3); a software anchor can be copied |
 | **Device cloning** | Two histories for one identity are detected as a fork and quarantined | Tested: every ordering of original and clone, restored backups, a clone lying about a retry |
 | **Replay** | Fresh ephemeral keys and nonces; proofs bound to the transcript | Tested |
 | **Man-in-the-middle** | Both sides sign the transcript including both key shares | Tested: substituted shares in either direction |
@@ -232,7 +247,7 @@ See `SECURITY.md` for the full threat model and limitations.
 |---|---|
 | `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
 | `hum` CLI — `target init / token / serve / devices / log / release`, `source enroll / send / status` | **v0.1** |
-| TPM 2.0 anchor (tested against a software TPM) | planned v0.2 |
+| TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2 (on main)** |
 | Secure element anchors (e.g. ATECC608, SE050) | planned v0.3 |
 | Rust crate, C FFI for embedded | planned |
 | Target daemon API (REST/gRPC), Prometheus metrics | planned |
@@ -250,7 +265,7 @@ Measured with the Python reference implementation (Python 3.12, Intel Core i5-82
 | 2 (P-256) | ≈ 3.0 ms | ≈ 490 |
 | 3 (hybrid post-quantum) | ≈ 3.3 ms | ≈ 2,700 |
 
-The State Acknowledgment is 79–87 bytes. On real hardware the anchor dominates: a discrete TPM typically takes tens of milliseconds or more per signature. Targets for microcontrollers (e.g. Cortex-M4) apply to the planned C implementation and have not been measured.
+With the device's key in a TPM anchor on swtpm (same machine), one TPM signature (load, sign, flush) takes ≈ 1.5 ms and a full session handshake ≈ 5.2–5.7 ms. The State Acknowledgment is 79–87 bytes. On real hardware the anchor dominates: a discrete TPM typically takes tens of milliseconds or more per signature. Targets for microcontrollers (e.g. Cortex-M4) apply to the planned C implementation and have not been measured.
 
 ---
 
@@ -277,7 +292,7 @@ The State Acknowledgment is 79–87 bytes. On real hardware the anchor dominates
 ## 12. ROADMAP
 
 **v0.1 (current)** — Python reference implementation: enrollment, sessions, winding with fork detection and recovery, three cipher suites, ledger, CLI, attack tests
-**v0.2** — TPM 2.0 anchor; Sign-off / Checkpoint Tokens and fast resumption; Merkle ledger with signed heads
+**v0.2** — TPM 2.0 anchor (done); Sign-off / Checkpoint Tokens and fast resumption; Merkle ledger with signed heads
 **v0.3** — Device attestation (TPM quotes); secure element anchors; Rust SDK
 **v0.4** — Target daemon API, metrics, Sentinel dashboard
 **v1.0** — Independent security audit and a formal model of the handshake (e.g. Tamarin or ProVerif) before Hum is recommended for production; wire format frozen

@@ -1,15 +1,20 @@
 """hum — command-line tool for Hum Targets and Sources.
 
-    hum target init DIR [--key-type ed25519|p256]
+    hum target init DIR [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
     hum target token DIR --address HOST:PORT [--suite x25519|p256|pq] [--hours 24] [--label TEXT]
     hum target serve DIR [--host 127.0.0.1] [--port 7300]
     hum target devices DIR
     hum target log DIR [--device ID] [--verify]
     hum target release DIR DEVICE_ID
 
-    hum source enroll DIR BUNDLE [--key-type ed25519|p256]
+    hum source enroll DIR BUNDLE [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
     hum source send DIR MESSAGE...
     hum source status DIR
+
+    hum tpm check [--tpm TCTI]
+
+TCTI names a TPM 2.0: device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT. The HUM_TPM
+environment variable sets it too.
 """
 from __future__ import annotations
 
@@ -20,10 +25,12 @@ import sys
 import time
 
 from . import __version__
-from .crypto import KEY_TYPE_NAMES, SUITE_ALIASES, get_suite
+from .anchors import ANCHOR_KINDS
+from .crypto import KEY_TYPE_NAMES, P256, SUITE_ALIASES, get_suite, verify
 from .net import connect, enroll, serve
 from .source import Device, Rejected
 from .target import Target
+from .tpm import Tpm, TpmError
 from .wire import ProtocolError
 
 KEY_TYPES = {"ed25519": 1, "p256": 2}
@@ -34,11 +41,19 @@ def _when(ts) -> str:
 
 
 # ------------------------------------------------------------------ target commands
+def _key_type(a):
+    return KEY_TYPES[a.key_type] if a.key_type else None
+
+
 def target_init(a):
-    t = Target.init(a.dir, KEY_TYPES[a.key_type])
+    t = Target.init(a.dir, _key_type(a), a.anchor, a.tpm)
     print(f"Target created in {a.dir}")
     print(f"  identity key  {KEY_TYPE_NAMES[t.anchor.key_type]}  {t.anchor.public_bytes().hex()}")
-    print("  Keep target.key and ledger.key secret; back them up together with ledger.sqlite.")
+    if t.anchor.kind == "tpm":
+        print(f"  anchor        TPM 2.0 at {t.anchor.tpm}: target.tpmkey works only with that TPM.")
+        print("  Keep ledger.key secret; back it up together with ledger.sqlite.")
+    else:
+        print("  Keep target.key and ledger.key secret; back them up together with ledger.sqlite.")
 
 
 def target_token(a):
@@ -98,7 +113,7 @@ def target_release(a):
 
 # ------------------------------------------------------------------ source commands
 def source_enroll(a):
-    dev, token = Device.create(a.dir, a.bundle, KEY_TYPES[a.key_type])
+    dev, token = Device.create(a.dir, a.bundle, _key_type(a), a.anchor, a.tpm)
 
     async def main():
         ch = await enroll(dev, token)
@@ -106,6 +121,8 @@ def source_enroll(a):
 
     asyncio.run(main())
     print(f"Enrolled device {dev.id} with {dev.state['target']['address']}.")
+    if dev.anchor.kind == "tpm":
+        print(f"Its identity key is inside the TPM at {dev.anchor.tpm} and cannot be copied.")
 
 
 def source_send(a):
@@ -126,6 +143,28 @@ def source_status(a):
     print(json.dumps(Device.load(a.dir).describe(), indent=2))
 
 
+# ------------------------------------------------------------------ tpm commands
+def tpm_check(a):
+    """Reach the TPM, make a throwaway identity key, sign with it and check the signature."""
+    from .anchors import TpmAnchor
+    with Tpm(a.tpm) as t:
+        info = t.describe()
+    print(f"TPM {info['family']} (revision {info['revision']:g}) at {info['interface']}")
+    print(f"  manufacturer  {info['manufacturer']}  {info['vendor']}  firmware {info['firmware']}")
+    anchor = TpmAnchor.generate(a.tpm)
+    ok = verify(P256, anchor.public_bytes(), anchor.sign(b"hum tpm check"), b"hum tpm check")
+    print(f"  identity key  created inside the TPM and signed: {'OK' if ok else 'FAILED'}")
+    if not ok:
+        sys.exit(1)
+
+
+def _anchor_args(c):
+    c.add_argument("--anchor", choices=ANCHOR_KINDS, default="software",
+                   help="where the identity key lives (tpm: a TPM 2.0, key type p256)")
+    c.add_argument("--tpm", help="which TPM: device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT")
+    c.add_argument("--key-type", choices=KEY_TYPES, help="ed25519 (software default) or p256")
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="hum", description="Hum: identity and trust for headless networks.")
     p.add_argument("--version", action="version", version=f"hum {__version__}")
@@ -133,7 +172,7 @@ def main(argv=None):
 
     t = sub.add_parser("target", help="run and manage a Target").add_subparsers(dest="cmd", required=True)
     c = t.add_parser("init", help="create a Target")
-    c.add_argument("dir"); c.add_argument("--key-type", choices=KEY_TYPES, default="ed25519"); c.set_defaults(fn=target_init)
+    c.add_argument("dir"); _anchor_args(c); c.set_defaults(fn=target_init)
     c = t.add_parser("token", help="issue a one-time enrollment bundle")
     c.add_argument("dir"); c.add_argument("--address", required=True, help="HOST:PORT devices will connect to")
     c.add_argument("--suite", choices=SUITE_ALIASES, default="x25519"); c.add_argument("--hours", type=float, default=24)
@@ -150,16 +189,20 @@ def main(argv=None):
 
     s = sub.add_parser("source", help="enroll and run a device").add_subparsers(dest="cmd", required=True)
     c = s.add_parser("enroll", help="enroll with a bundle from the Target")
-    c.add_argument("dir"); c.add_argument("bundle"); c.add_argument("--key-type", choices=KEY_TYPES, default="ed25519")
-    c.set_defaults(fn=source_enroll)
+    c.add_argument("dir"); c.add_argument("bundle"); _anchor_args(c); c.set_defaults(fn=source_enroll)
     c = s.add_parser("send", help="authenticate and send a message")
     c.add_argument("dir"); c.add_argument("message", nargs="+"); c.set_defaults(fn=source_send)
     c = s.add_parser("status", help="show this device"); c.add_argument("dir"); c.set_defaults(fn=source_status)
 
+    s = sub.add_parser("tpm", help="check a TPM 2.0 for use as an anchor").add_subparsers(dest="cmd", required=True)
+    c = s.add_parser("check", help="reach the TPM and test signing with a key inside it")
+    c.add_argument("--tpm", help="device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT"); c.set_defaults(fn=tpm_check)
+
     a = p.parse_args(argv)
     try:
         a.fn(a)
-    except (Rejected, ProtocolError, FileExistsError, FileNotFoundError, ValueError, KeyError, OSError) as e:
+    except (Rejected, ProtocolError, TpmError, FileExistsError, FileNotFoundError, ValueError, KeyError,
+            OSError) as e:
         print(f"hum: {e}", file=sys.stderr)
         sys.exit(1)
 

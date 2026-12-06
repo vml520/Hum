@@ -14,10 +14,10 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - read, drop, delay, replay, reorder, alter and inject any network traffic between Sources and Targets;
 - know every public value: device IDs, public keys, cipher suites, the protocol itself;
 - run any number of their own devices and connect from many addresses;
-- copy a device's files, if the device uses a software anchor (key file);
+- copy all of a device's files (with a software anchor this copies the identity; with a TPM anchor it does not);
 - restore a device from an old backup.
 
-**Trusted:** the Target, its identity key (`target.key`) and ledger key (`ledger.key`); the private delivery of each enrollment bundle to its device; the device's anchor while the device is running genuine software.
+**Trusted:** the Target, its identity key (`target.key`, or the TPM holding `target.tpmkey`) and ledger key (`ledger.key`); the private delivery of each enrollment bundle to its device; the device's anchor while the device is running genuine software.
 
 ## What Hum v0.1 provides (each covered by tests in `tests/`)
 
@@ -30,24 +30,28 @@ Please report suspected vulnerabilities privately through GitHub's **Security â†
 - **No lockout by others.** An attacker can't get a device quarantined without its key, and failed attempts are rate-limited per network address, never per device.
 - **Tamper-evident log.** The ledger's events form a hash chain; editing past events breaks it.
 - **Secrets encrypted at rest** on the Target (winding states, enrollment tokens).
+- **Identity keys that can't be copied,** with the TPM 2.0 anchor: the key is generated inside the TPM as non-exportable, and a copy of the device's files can't sign anywhere else (tested against the swtpm software TPM).
 
 ## Limitations (what v0.1 does not do)
 
-- **Software anchors can be copied.** With a key file, anyone who reads the device's storage holds its identity. Hum then *detects* the copy, but only once both copies have been used: a clone can authenticate until the original next connects (or, if the clone went first, until the clone's history is contradicted). Hardware anchors (planned) stop copying outright.
+- **Software anchors can be copied.** With a key file, anyone who reads the device's storage holds its identity. Hum then *detects* the copy, but only once both copies have been used: a clone can authenticate until the original next connects (or, if the clone went first, until the clone's history is contradicted). The TPM 2.0 anchor stops copying outright; use it wherever a device has a TPM.
 - **The Target can't tell which copy is genuine** after a fork. It quarantines the identity; an operator decides.
 - **Restoring a device from a backup looks like a clone** and quarantines it. This is intended: a restored device must enroll again.
 - **A compromised device that is still running** can use its own anchor. Hardware keys prevent copying, not misuse by malware on the device. Measured-boot attestation is planned.
+- **The Target can't verify where a device's key lives.** A device enrolled with `--anchor tpm` says it uses a TPM P-256 key, and the Target can't yet check that claim (TPM attestation, v0.3). The one-time bundle still decides who may enroll.
+- **swtpm is a test tool.** The software TPM keeps its secrets in a state file: copy the file and you have copied the TPM. Use a hardware or firmware TPM in production.
+- **Someone holding a device can use its TPM key** while they have it (without extracting it), like any hardware key. If they relay its signatures to a copy running elsewhere, the winding exposes the fork.
 - **A compromised Target** compromises everything it serves. Protect `target.key` and `ledger.key`.
 - **Device IDs travel in the clear.** Anyone watching can see which device connects (no identity hiding). The Target also answers "unknown device" differently from a failed proof, so enrollment status can be probed.
 - **Authentication isn't post-quantum.** Suite 3 protects session confidentiality against a future quantum computer; signatures are still Ed25519 / P-256.
 - **Denial of service by the network** (dropping traffic) can't be prevented by any protocol. Refused attempts are logged, so a large distributed flood grows the ledger.
 - **Enrollment depends on the bundle staying secret** until it's used (single use, 24 hours by default).
-- **Not yet implemented:** TPM and secure element anchors, Sign-off and session resumption, signed Merkle ledger heads, attestation.
+- **Not yet implemented:** secure element anchors, Sign-off and session resumption, signed Merkle ledger heads, attestation, TPM access on Windows.
 
 ## Operating a Target safely
 
 - Keep `target.key` and `ledger.key` readable only by the Target's user, and back them up together with `ledger.sqlite`. Without `ledger.key` the stored winding states can't be read and every device must enroll again.
 - Deliver each enrollment bundle privately, and only to the device it's for; issue a fresh one per device.
 - Run `hum target log --verify` regularly, and treat a `fork detected` event as a security incident: find the copy before releasing the identity.
-- Prefer hardware anchors for devices in places where someone could open them, once available.
+- Enroll devices with `--anchor tpm` wherever they have a TPM 2.0, especially in places where someone could open them. Run `hum tpm check` on the device first.
 - For regulated environments, use suite 2 (FIPS-approved algorithms) on a FIPS-validated cryptographic module.

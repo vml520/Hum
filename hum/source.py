@@ -1,7 +1,8 @@
 """The Source: a headless device that enrolls with a Target and then proves itself each session.
 
 A device directory holds:
-    device.key    the identity key (SoftwareAnchor; mode 0600)
+    device.key    the identity key, with a software anchor (mode 0600), or
+    device.tpmkey the TPM-encrypted identity key, with a TPM anchor (useless on any other TPM)
     device.json   cipher suite, the Target's pinned public key and address, and the current
                   winding (k, w)
 
@@ -26,8 +27,8 @@ try:
 except ImportError:          # Windows: fall back to a per-process lock
     fcntl = None
 _LOCAL_LOCKS: set = set()
-from .anchors import SoftwareAnchor, write_private
-from .crypto import ED25519, KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_finish, kx_start, sig_input, verify
+from .anchors import anchor_path, load_anchor, new_anchor, write_private
+from .crypto import KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_finish, kx_start, sig_input, verify
 from .session import Session, derive_keys
 from .target import BUNDLE_PREFIX
 from .wire import FLAG_RETRY, Msg, ProtocolError, decode, encode
@@ -95,17 +96,20 @@ class Device:
 
     # -------------------------------------------------------------- files
     @classmethod
-    def create(cls, directory, bundle: str, key_type: int = ED25519, anchor=None) -> tuple:
+    def create(cls, directory, bundle: str, key_type=None, anchor="software", tpm=None) -> tuple:
         """Make a new device identity for an enrollment bundle. Returns (device, token info);
-        the token is kept in memory only and used by the enrollment handshake."""
+        the token is kept in memory only and used by the enrollment handshake.
+
+        anchor: "software" (a key file; Ed25519 unless key_type is P-256), "tpm" (a key inside
+        the TPM 2.0 at `tpm`, see tpm.py), or a ready anchor object, which the caller keeps."""
         b = parse_bundle(bundle)
         get_suite(b["suite"])
         d = Path(directory)
         if (d / "device.json").exists():
             raise FileExistsError(f"{d} already holds a device")
-        if anchor is None:
-            anchor = SoftwareAnchor.generate(key_type)
-            anchor.save(d / "device.key")
+        if anchor is None or isinstance(anchor, str):
+            anchor = new_anchor(anchor or "software", key_type, tpm)
+            anchor.save(anchor_path(d, "device", anchor))
         state = {"hum": 1, "suite": b["suite"], "key_type": anchor.key_type,
                  "device_id": device_id(anchor.key_type, anchor.public_bytes()).hex(),
                  "target": {"key_type": b["target_key_type"], "pub": base64.b64encode(b["target_pub"]).decode(),
@@ -116,10 +120,11 @@ class Device:
         return dev, {"token_id": b["token_id"], "token": b["token"]}
 
     @classmethod
-    def load(cls, directory, anchor=None) -> "Device":
+    def load(cls, directory, anchor=None, tpm=None) -> "Device":
+        """Open a device. `tpm` overrides which TPM a TPM anchor uses (see tpm.resolve_tcti)."""
         d = Path(directory)
         state = json.loads((d / "device.json").read_text())
-        return cls(d, anchor or SoftwareAnchor.load(d / "device.key"), state)
+        return cls(d, anchor or load_anchor(d, "device", tpm), state)
 
     def _save(self) -> None:
         write_private(self.dir / "device.json", json.dumps(self.state, indent=2).encode())
@@ -167,9 +172,12 @@ class Device:
 
     def describe(self) -> dict:
         w = self.state["winding"]
-        return {"device_id": self.id, "key": KEY_TYPE_NAMES[self.state["key_type"]], "anchor": self.anchor.kind,
-                "suite": get_suite(self.suite).name, "target": self.state["target"]["address"],
-                "enrolled": bool(w), "winding_count": w["k"] if w else None}
+        out = {"device_id": self.id, "key": KEY_TYPE_NAMES[self.state["key_type"]], "anchor": self.anchor.kind,
+               "suite": get_suite(self.suite).name, "target": self.state["target"]["address"],
+               "enrolled": bool(w), "winding_count": w["k"] if w else None}
+        if self.anchor.kind == "tpm":
+            out["tpm"] = self.anchor.tpm
+        return out
 
 
 class SourceHandshake:

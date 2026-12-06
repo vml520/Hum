@@ -26,8 +26,8 @@ from pathlib import Path
 from typing import Optional
 
 from . import winding
-from .anchors import SoftwareAnchor, write_private
-from .crypto import (ED25519, KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond,
+from .anchors import anchor_exists, anchor_path, load_anchor, new_anchor, write_private
+from .crypto import (KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond,
                      load_public_key, mac_equal, sig_input, verify)
 from .ledger import ACTIVE, QUARANTINED, RELEASED, DeviceRecord, Ledger
 from .session import Session, derive_keys
@@ -76,25 +76,27 @@ class Target:
 
     # -------------------------------------------------------------- setup
     @classmethod
-    def init(cls, directory, key_type: int = ED25519) -> "Target":
+    def init(cls, directory, key_type=None, anchor: str = "software", tpm=None) -> "Target":
+        """Create a Target. anchor: "software" (target.key; Ed25519 unless key_type is P-256)
+        or "tpm" (a P-256 key inside the TPM 2.0 at `tpm`, see tpm.py)."""
         d = Path(directory)
         d.mkdir(parents=True, exist_ok=True)
-        if (d / "target.key").exists():
+        if anchor_exists(d, "target"):
             raise FileExistsError(f"{d} already holds a Target")
-        anchor = SoftwareAnchor.generate(key_type)
-        anchor.save(d / "target.key")
+        a = new_anchor(anchor, key_type, tpm)
+        a.save(anchor_path(d, "target", a))
         write_private(d / "ledger.key", os.urandom(32))
-        (d / "target.json").write_text(json.dumps({"hum": 1, "key_type": KEY_TYPE_NAMES[key_type],
-                                                   "created": time.time()}, indent=2))
-        t = cls.open(d)
-        t.ledger.log("target created", None, {"key_type": KEY_TYPE_NAMES[key_type],
-                                               "public_key": anchor.public_bytes().hex()})
+        (d / "target.json").write_text(json.dumps({"hum": 1, "key_type": KEY_TYPE_NAMES[a.key_type],
+                                                   "anchor": a.kind, "created": time.time()}, indent=2))
+        t = cls.open(d, tpm=tpm)
+        t.ledger.log("target created", None, {"key_type": KEY_TYPE_NAMES[a.key_type], "anchor": a.kind,
+                                               "public_key": a.public_bytes().hex()})
         return t
 
     @classmethod
-    def open(cls, directory, policy: Optional[Policy] = None) -> "Target":
+    def open(cls, directory, policy: Optional[Policy] = None, tpm=None) -> "Target":
         d = Path(directory)
-        anchor = SoftwareAnchor.load(d / "target.key")
+        anchor = load_anchor(d, "target", tpm)
         ledger = Ledger(d / "ledger.sqlite", (d / "ledger.key").read_bytes())
         return cls(anchor, ledger, policy)
 
