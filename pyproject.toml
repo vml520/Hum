@@ -9,7 +9,7 @@ description = "Hum: identity and trust for headless networks, built only from ve
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Victor Luna" }]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 dependencies = ["cryptography>=48"]
 classifiers = [
   "Development Status :: 3 - Alpha",

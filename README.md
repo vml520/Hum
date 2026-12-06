@@ -22,7 +22,7 @@ The full protocol is in [SPEC.md](SPEC.md).
 
 ## Quick start
 
-Requires Python 3.9+.
+Requires Python 3.10+.
 
 ```sh
 pip install .            # from this repository; installs the `hum` command

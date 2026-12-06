@@ -78,6 +78,8 @@ def test_python_and_dependencies_match_pyproject():
     pyproject, readme = doc("pyproject.toml"), doc("README.md")
     python = re.search(r'requires-python = ">=([\d.]+)"', pyproject).group(1)
     assert f"Requires Python {python}+" in readme
+    tested = re.findall(r'"(\d+\.\d+)"', re.search(r"python: \[(.*)\]", doc(".github/workflows/tests.yml")).group(1))
+    assert min(tested, key=version) == python, "CI must test the oldest Python version pyproject.toml allows"
     deps = re.findall(r'"([A-Za-z0-9_.-]+)[<>=!~]', re.search(r"^dependencies = \[(.*)\]", pyproject, re.M).group(1))
     only = re.search(r"Its only dependency is ([^.(]+)", readme)
     assert only and len(deps) == 1 and deps[0] in only.group(1)
