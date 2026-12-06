@@ -65,7 +65,11 @@ class SoftwareTpm:
     def stop(self) -> None:
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
-            self.proc.wait(10)
+            try:
+                self.proc.wait(10)
+            except subprocess.TimeoutExpired:          # a busy CI machine: don't fail the test over it
+                self.proc.kill()
+                self.proc.wait(10)
         if self.proc:
             self.proc.stderr.close()
 
