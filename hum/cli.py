@@ -316,7 +316,7 @@ def _anchor_args(c):
     c.add_argument("--key-type", choices=KEY_TYPES, help="ed25519 (software default) or p256")
 
 
-def main(argv=None):
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="hum", description="Hum: identity and trust for headless networks.")
     p.add_argument("--version", action="version", version=f"hum {__version__}")
     sub = p.add_subparsers(dest="role", required=True)
@@ -383,8 +383,11 @@ def main(argv=None):
     c.add_argument("file"); c.add_argument("--key", required=True, help="the Target's public key (hex)")
     c.add_argument("--previous", metavar="HEAD.json", help="an earlier head this one must extend")
     c.set_defaults(fn=audit)
+    return p
 
-    a = p.parse_args(argv)
+
+def main(argv=None):
+    a = build_parser().parse_args(argv)
     try:
         a.fn(a)
     except (Rejected, ProtocolError, TpmError, FileExistsError, FileNotFoundError, ValueError, KeyError,

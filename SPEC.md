@@ -373,7 +373,7 @@ Resumption removes exactly one thing, the device's signature, so it matters in p
 
 Planned, in order:
 
-**v0.4 — Releases and project basics.** Published on PyPI through an automated, signed release (trusted publishing, build provenance); a CHANGELOG and a compatibility policy for the wire format; published test vectors so other implementations can check themselves; fuzzing of the message decoder; linting and type checking in CI, with type hints shipped for library users; dependency scanning; CONTRIBUTING, a code of conduct and an API reference.
+**v0.4 — Releases and project basics.** Published on PyPI through an automated, signed release (trusted publishing, build provenance); a CHANGELOG and a compatibility policy for the wire format; published test vectors so other implementations can check themselves; fuzzing of the message decoder; linting and type checking in CI, with type hints shipped for library users; dependency scanning; a code of conduct, review and release steps in CONTRIBUTING, and an API reference.
 
 **v0.5 — Operating a Target.** Backup and restore of the ledger that doesn't turn every device into an apparent fork (a restored ledger is behind the devices' windings); Target key rotation and recovery after compromise; high availability beyond one SQLite file; structured logging, metrics and a health check; a config file, a systemd unit and a container image; key update within long sessions.
 
@@ -390,6 +390,7 @@ Planned, in order:
 - **Repository:** `github.com/vml520/Hum`
 - **Overview and quick start:** `README.md`
 - **Threat model and vulnerability reporting:** `SECURITY.md`
+- **Documentation rules and release checklist:** `CONTRIBUTING.md`
 
 ---
 

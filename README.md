@@ -193,6 +193,8 @@ pip install -e ".[test]"
 pytest
 ```
 
+[CONTRIBUTING.md](CONTRIBUTING.md) has the rules for documentation and code comments, and the release checklist; `tests/test_docs.py` checks the rules a machine can check.
+
 The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; forged history certificates and succession proofs; devices that are no longer active trying to reach tunneled services; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
 
 ```
@@ -210,7 +212,7 @@ hum/
   net.py       TCP transport (asyncio)
   tunnel.py    TCP protocols carried over Hum (device and Target sides)
   cli.py       the `hum` command
-tests/         attack and integration tests
+tests/         attack, integration and documentation tests
 examples/      demo.py
 ```
 
