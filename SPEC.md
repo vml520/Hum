@@ -57,18 +57,18 @@ To authenticate, a device proves both: a **signature** with its identity key, an
 
 ### 4.1 The Source (Incarnate Vessel)
 - **Form:** a headless device, VM or service.
-- **Anchor:** a software anchor (key file), or a TPM 2.0 anchor (v0.2): the key is generated inside the TPM and never leaves it (§5.10). Secure elements plug into the same interface (v0.3).
+- **Anchor:** a software anchor (key file), or a TPM 2.0 anchor (v0.2): the key is generated inside the TPM and never leaves it (§5.10). Secure elements will plug into the same interface (planned, v0.6).
 - **Role:** holds its identity key and winding state; proves itself to the Target.
-- **Language:** Python reference implementation; Rust crate and C bindings planned.
+- **Language:** Python reference implementation; a Rust implementation with a C interface is planned (v0.6).
 
 ### 4.2 The Target (Disembodied Oracle)
-- **Form:** a long-running process (v0.1); serverless and managed-database deployments later.
+- **Form:** a long-running process with one SQLite ledger; high availability beyond one SQLite file is planned (v0.5).
 - **Role:** issues one-time enrollment tokens, verifies Sources, keeps the ledger, opens sessions.
 - **State:** SQLite ledger with secrets encrypted at rest; an event log that is both hash-chained and a Merkle tree with Target-signed heads (§5.11).
 
 ### 4.3 The Transport
 - **v0.1:** TCP with length-prefixed frames. The handshake is transport-independent ("sans-IO"), so any link that delivers messages in order (serial links, message queues, a TLS connection) can carry it.
-- **v0.3:** tunnels carry any TCP protocol (MQTT, HTTP, Modbus/TCP ...) over Hum sessions, unchanged (§5.14), and exporters give applications keys bound to a session (§5.13), e.g. a pre-shared key for standard TLS or DTLS. Records must arrive in order, so datagram transports (UDP, CoAP, LoRa) are not carried directly; see §12.
+- **v0.3:** tunnels carry any TCP protocol (MQTT, HTTP, Modbus/TCP ...) over Hum sessions, unchanged (§5.14), and exporters give applications keys bound to a session (§5.13), e.g. a pre-shared key for standard TLS or DTLS. Records must arrive in order, so datagram links (UDP, LoRa radio) and the protocols on them (CoAP, LwM2M, LoRaWAN) are not carried directly; see §12.
 
 ---
 
@@ -126,7 +126,7 @@ Inside the encrypted channel each record's plaintext starts with a type byte: 0 
 PROOF flag bit 0 = **RETRY**: "my last attempt from this winding state was never acknowledged."
 
 ### 5.5 Transcript and Signatures
-Both sides hash every handshake message, in order, into a running transcript (`TH = SHA-256(TH ‖ len ‖ message)`, starting from a label that separates enrollment from a session). Every signature and MAC covers the transcript, binding it to this conversation's ephemeral keys, nonces, suite and identities. Signed data is prefixed with a role label (`target challenge`, `device proof`, `device enrollment`, `target ack`), so a signature made for one step can't be used at another. In PROOF the MAC is computed first and the signature then covers it, so nobody can alter the MAC (or the flags or count) in transit without breaking the signature.
+Both sides hash every handshake message, in order, into a running transcript (`TH = SHA-256(TH ‖ len ‖ message)`, starting from a label that separates enrollment from a session). Every signature and MAC covers the transcript, binding it to this conversation's ephemeral keys, nonces, suite and identities. Signed data is prefixed with a role label (`target challenge`, `device proof`, `device enrollment`, `device succession`, `target ack`, `target checkpoint`, `ledger head`), so a signature made for one step can't be used at another. In PROOF the MAC is computed first and the signature then covers it, so nobody can alter the MAC (or the flags or count) in transit without breaking the signature.
 
 ### 5.6 Key Schedule
 ```
@@ -228,7 +228,7 @@ An anchor holds an identity key and signs on request; nothing else in Hum ever s
 - **Parent.** By default, a storage key re-derived with `TPM2_CreatePrimary` from the TPM's owner hierarchy whenever it's needed (ECC P-256, AES-128-CFB, `restricted | decrypt | fixedTPM | fixedParent | sensitiveDataOrigin | userWithAuth | noDA`). It comes out the same every time on the same TPM and exists on no other. A persistent storage key (e.g. handle `0x81000001`) can be used instead, which needs no owner authorization.
 - **Signing.** Hum hashes the data to be signed with SHA-256, loads the key, and calls `TPM2_Sign` (ECDSA, SHA-256, null ticket). Every signature is verified against the public key before use, and every transient object is flushed afterwards.
 - **Interface.** A small command client (`hum/tpm.py`, standard library only) sends TPM 2.0 commands through the Linux kernel's resource manager (`/dev/tpmrm0`), or to the swtpm software TPM over TCP or a Unix socket. No secret crosses the interface (empty authorization, signing only), so commands use a password session without parameter encryption.
-- **Limits.** The Target can't yet verify that a device's key really is in a TPM: that needs attestation (v0.3). Clearing the TPM destroys its owner hierarchy seed and with it the identity, so the device must enroll again. swtpm keeps its state in a file, so a copied swtpm state copies the "TPM": it is for testing only.
+- **Limits.** The Target can't yet verify that a device's key really is in a TPM: that needs attestation (planned, v0.6). Clearing the TPM destroys its owner hierarchy seed and with it the identity, so the device must enroll again. swtpm keeps its state in a file, so a copied swtpm state copies the "TPM": it is for testing only.
 
 ### 5.11 Ledger: Merkle Tree and Signed Heads
 Every ledger event is a leaf of a Merkle tree built exactly as in Certificate Transparency (RFC 9162 §2.1): leaf hash `SHA-256(0x00 ‖ leaf)`, node hash `SHA-256(0x01 ‖ left ‖ right)`, where a leaf is `"hum/1 event " ‖ JSON[seq, time, device, kind, detail]`. The tests check the construction against CT's reference vectors.
@@ -250,8 +250,6 @@ A device that changes hands always gets a brand-new identity key, generated on t
 The same succession within one owner is **key rotation**: if the replaced identity is active in the same ledger, it is released ("replaced by …") as the new one enrolls.
 
 What a history certificate proves: that the previous owner's Target recorded this history for this key in its append-only log (auditable against heads others hold, §5.11), and that the device now enrolling held that key. It cannot prove the previous owner logged everything truthfully; that remains their signed statement. With a software anchor the succession proves possession of the old key file; with a TPM anchor, of the old key in that TPM.
-
----
 
 ### 5.13 Exporters
 `Session.export(label, context, length)` (and `Channel.export`) gives the application keying material that both ends of a session compute identically and nobody else can, following the design of TLS 1.3 exporters (RFC 8446 §7.5). The label (1–255 bytes) names the purpose, the context binds the output to anything else, and the length (1–8,160 bytes) is part of the derivation, so outputs for different labels, contexts or lengths are independent, and none reveals the session's own keys. Resumed sessions export too.
@@ -275,7 +273,7 @@ Only enrolled, active devices reach a service, each tunnel connection is a sessi
 
 | Threat | Mitigation | Status |
 |---|---|---|
-| **Key extraction** | Hardware anchors keep the private key non-exportable | TPM 2.0 anchor tested against swtpm: a copied key file can't sign with any other TPM. Secure elements planned (v0.3); a software anchor can be copied |
+| **Key extraction** | Hardware anchors keep the private key non-exportable | TPM 2.0 anchor tested against swtpm: a copied key file can't sign with any other TPM. Secure elements planned (v0.6); a software anchor can be copied |
 | **Device cloning** | Two histories for one identity are detected as a fork and quarantined | Tested: every ordering of original and clone, restored backups, a clone lying about a retry |
 | **Replay** | Fresh ephemeral keys and nonces; proofs bound to the transcript | Tested |
 | **Man-in-the-middle** | Both sides sign the transcript including both key shares | Tested: substituted shares in either direction |
@@ -284,6 +282,8 @@ Only enrolled, active devices reach a service, each tunnel connection is a sessi
 | **State desync** | One-step recovery with the signed RETRY flag | Tested: lost ACKs, repeated loss, crash before saving |
 | **Rollback** | Signed State Acknowledgments and Checkpoint Tokens; old states are forks | Tested |
 | **Resumption abuse** | Checkpoint Tokens are single-use, expire, are bound to the winding count and revoked by any other session; the Target still signs; fresh key exchange; a token holder with another history is a fork | Tested: reuse, expiry, revocation, forged or misplaced tokens, altered binders, clones resuming first or second, ticket guessing |
+| **Ownership transfer abuse** | Succession proofs signed by the old and the new key; history certificates checked against the previous owner's signed log and bound to the key the device proved it held | Tested: forged and altered certificates, a history attached to another identity, claiming a predecessor without its key, reused or altered succession signatures |
+| **Unauthorized use of tunneled services** | Each tunnel connection is a full or resumed session; only active devices are forwarded | Tested: a released device, and a session that names no service, never reach the service |
 | **Ledger rewriting** | Hash chain, Merkle tree, Target-signed heads kept by auditors, consistency proofs | Tested: edited and deleted events; an operator rewriting history with the real keys is exposed by an earlier head |
 | **Tampering** | Strict parsing, signatures, AEAD | Tested: every message, bit by bit; fuzzing |
 | **Downgrade** | Suite fixed at enrollment; version byte fixed | Tested |
@@ -291,7 +291,7 @@ Only enrolled, active devices reach a service, each tunnel connection is a sessi
 | **Eavesdropping, later key theft** | Ephemeral key exchange gives forward secrecy | By construction |
 | **Quantum attacker recording traffic** | Suite 3 hybrid key exchange (ML-KEM-768) | Session confidentiality only; authentication is still classical |
 | **Compromised Target** | — | Out of scope: the Target is trusted |
-| **Compromised device while running** | Measured-boot attestation planned | Not covered yet |
+| **Compromised device while running** | Measured-boot attestation planned (v0.6) | Not covered yet |
 
 See `SECURITY.md` for the full threat model and limitations.
 
@@ -306,7 +306,7 @@ See `SECURITY.md` for the full threat model and limitations.
 **Administrative controls (layered defense):**
 - Rate limiting per network address (default 10 failures / 60 s → 5-minute cooldown).
 - Release and re-enrollment by an operator (`hum target release`, then a new token).
-- Forensic log of every enrollment, session, sign-off, resumption, refusal, fork and release, hash-chained and in a Merkle tree, so edits are detectable (`hum target log --verify`) and provable to outsiders through signed heads (`hum target head`, `hum audit`).
+- Forensic log of every enrollment, session, sign-off, resumption, refusal, fork, release, transfer and history import, hash-chained and in a Merkle tree, so edits are detectable (`hum target log --verify`) and provable to outsiders through signed heads (`hum target head`, `hum audit`).
 
 ---
 
@@ -315,23 +315,24 @@ See `SECURITY.md` for the full threat model and limitations.
 | Component | Status |
 |---|---|
 | `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
-| `hum` CLI — `target init / token / serve / devices / log / release / head / prove / transfer / import-history`, `source enroll / send / tunnel / status`, `audit` | **v0.1–v0.3** |
+| `hum` CLI — `target init / token / serve / devices / log / release / head / prove / transfer / import-history`, `source enroll / send / tunnel / status`, `tpm check`, `audit` | **v0.1–v0.3** |
+| TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
 | Sign-off with Checkpoint Tokens and resumption | **v0.2** |
 | Merkle ledger with signed heads, inclusion and consistency proofs, offline audit | **v0.2** |
 | Change of owner: history certificates and succession proofs (`target transfer`, `target import-history`, `source enroll --replaces`); key rotation | **v0.3** |
 | Tunnels for TCP protocols (MQTT, HTTP, Modbus/TCP ...), named services, PROXY protocol v2 (tested with mosquitto and HTTP) | **v0.3** |
 | Exporters: application keys bound to a session (e.g. a TLS/DTLS pre-shared key) | **v0.3** |
-| TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
-| Secure element anchors (e.g. ATECC608, SE050) | planned |
-| Rust crate, C FFI for embedded | planned |
-| Target daemon API (REST/gRPC), Prometheus metrics | planned |
-| `hum-sentinel` dashboard: fleet view, fork and drift alerts, log export | planned |
+| Structured logging, metrics (e.g. Prometheus), health check | planned (v0.5) |
+| Rust implementation with a C interface for embedded devices | planned (v0.6) |
+| Secure element anchors (e.g. ATECC608, SE050), TPM attestation | planned (v0.6) |
+| Target daemon API (REST/gRPC) | planned (v0.7) |
+| Sentinel dashboard: fleet view, fork and drift alerts, log export | planned (v0.7) |
 
 ---
 
 ## 9. PERFORMANCE CHARACTERISTICS
 
-Measured with the Python reference implementation (Python 3.12, Intel Core i5-8257U at 1.4 GHz, macOS 15.8), both sides in one process, including durable ledger writes; medians of 40 runs, all in one sitting (absolute times vary with machine load):
+Measured at v0.2 with the Python reference implementation (Python 3.12, Intel Core i5-8257U at 1.4 GHz, macOS 15.8), both sides in one process, including durable ledger writes; medians of 40 runs, all in one sitting (absolute times vary with machine load). v0.3 left these handshake messages unchanged and adds one key derivation per session:
 
 | Device anchor, suite | Full session | Resumed session | Bytes, full / resumed (4 handshake messages) |
 |---|---|---|---|
@@ -351,7 +352,7 @@ Resumption removes exactly one thing, the device's signature, so it matters in p
 | **Hosted** | A provider runs the Target; operators manage Sources |
 | **On-Premise** | The Target runs in the operator's own infrastructure |
 | **Air-Gapped** | Fully offline; Hum needs no outside service |
-| **Hybrid** | Hosted Target with an on-premise ledger replica (planned) |
+| **Hybrid** | Hosted Target with an on-premise ledger replica (planned, with high availability in v0.5) |
 
 ---
 
@@ -376,7 +377,7 @@ Planned, in order:
 
 **v0.5 — Operating a Target.** Backup and restore of the ledger that doesn't turn every device into an apparent fork (a restored ledger is behind the devices' windings); Target key rotation and recovery after compromise; high availability beyond one SQLite file; structured logging, metrics and a health check; a config file, a systemd unit and a container image; key update within long sessions.
 
-**v0.6 — Devices and constrained networks.** A Rust device implementation with a C interface for microcontrollers; Hum identity paired with the standards for datagram links (EDHOC/OSCORE or DTLS for UDP, CoAP, LwM2M, LoRaWAN), with Hum providing identity, history and change of owner; reverse tunnels for services on the device (e.g. a Modbus server reached from a central master); per-device permissions for tunnel services; device attestation (TPM quotes); secure element anchors (e.g. ATECC608, SE050).
+**v0.6 — Devices and constrained networks.** A Rust device implementation with a C interface for microcontrollers; Hum identity paired with the standards built for constrained networks (EDHOC/OSCORE or DTLS) for CoAP and LwM2M over UDP and for low-power radio networks such as LoRaWAN, with Hum providing identity, history and change of owner; reverse tunnels for services on the device (e.g. a Modbus server reached from a central master); per-device permissions for tunnel services; device attestation (TPM quotes); secure element anchors (e.g. ATECC608, SE050).
 
 **v0.7 — Fleet tools.** A Target daemon API (REST/gRPC) and the Sentinel dashboard: fleet view, fork and drift alerts, log export.
 

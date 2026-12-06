@@ -68,7 +68,7 @@ The TPM generates an ECDSA P-256 key that it will never export. `device.tpmkey` 
 Hum uses `/dev/tpmrm0` by default; the user running Hum needs access to it (usually membership of the `tss` group). Pick another TPM with `--tpm` or the `HUM_TPM` environment variable:
 
 - `device:/dev/tpmrm0` — a hardware or firmware TPM, through the Linux kernel's resource manager
-- `swtpm:host=127.0.0.1,port=2321` — the [swtpm](https://github.com/stefanberger/swtpm) software TPM
+- `swtpm:host=127.0.0.1,port=2321` — the [swtpm](https://github.com/stefanberger/swtpm) software TPM (or `swtpm:path=SOCKET` for its Unix socket)
 
 To try it without TPM hardware, run swtpm (`apt install swtpm` or `brew install swtpm`):
 
@@ -83,7 +83,7 @@ hum tpm check
 
 swtpm keeps its secrets in an ordinary state file, so it is for development and testing only: whoever copies that file has copied the TPM.
 
-Hum talks to the TPM through its own small command client (`hum/tpm.py`, standard library only); all the cryptography happens inside the TPM. Not yet available: proving to the Target that a key really is in a TPM (attestation, v0.3), and TPM access on Windows.
+Hum talks to the TPM through its own small command client (`hum/tpm.py`, standard library only); all the cryptography happens inside the TPM. Not yet available: proving to the Target that a key really is in a TPM (attestation, planned for v0.6), and TPM access on Windows.
 
 ## Sign-off and resumption
 
@@ -107,7 +107,7 @@ hum target prove ./target 12 > proof.json                                 # even
 hum audit proof.json --key TARGET_KEY
 ```
 
-`TARGET_KEY` is the public key `hum target init` printed. Whoever holds the Target's keys could rebuild a self-consistent ledger, but not one that extends a head someone else already kept.
+`TARGET_KEY` is the public key `hum target init` printed (it is also the `target_key` field of every head). Whoever holds the Target's keys could rebuild a self-consistent ledger, but not one that extends a head someone else already kept.
 
 ## Changing owners
 
@@ -149,7 +149,7 @@ curl http://127.0.0.1:8080/
 
 Each connection is its own Hum session; after the first, connections resume from a Checkpoint Token, so the device doesn't sign again. Add `--proxy-protocol` on the server to tell each service which device is connecting: a standard PROXY protocol v2 header (read by HAProxy, nginx, Envoy and others) carries the device's address and its device ID. Two rules: keep services reachable only through the Target, and keep the device's tunnel on loopback (the default), since any program that can reach it uses the device's identity.
 
-Tunnels need a TCP-style connection. For UDP-based protocols (CoAP, LwM2M, LoRaWAN), the plan is to pair Hum's identity with the standards built for them (EDHOC/OSCORE or DTLS); see the [roadmap](SPEC.md#12-roadmap).
+Tunnels need a TCP connection. For protocols over UDP (CoAP, LwM2M) and for low-power radio networks (LoRaWAN), the plan is to pair Hum's identity with the standards built for constrained networks (EDHOC/OSCORE or DTLS); see the [roadmap](SPEC.md#12-roadmap).
 
 ## Use it from Python
 
@@ -193,7 +193,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
+The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; forged history certificates and succession proofs; devices that are no longer active trying to reach tunneled services; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
 
 ```
 hum/
@@ -204,7 +204,7 @@ hum/
   winding.py   the winding: proof, advance, first state at enrollment
   target.py    the Target: tokens, verification, fork detection, rate limiting
   source.py    the device side
-  ledger.py    devices, tokens, checkpoints, event log: hash chain + Merkle tree (SQLite)
+  ledger.py    devices, tokens, checkpoints, successions, event log: hash chain + Merkle tree (SQLite)
   merkle.py    Merkle tree, proofs and signed heads (RFC 9162 construction)
   session.py   encrypted records, checkpoint secrets, exporters
   net.py       TCP transport (asyncio)
@@ -218,8 +218,8 @@ examples/      demo.py
 
 - **v0.3 (current):** change of owner, tunnels for TCP protocols, exporters
 - **v0.4:** releases and project basics: PyPI with signed releases, changelog and compatibility policy, test vectors, fuzzing, type checking
-- **v0.5:** operating a Target: safe backup and restore, Target key rotation, high availability, logging and metrics, packaging for servers
-- **v0.6:** devices and constrained networks: Rust/C implementation, UDP/CoAP/LoRa via EDHOC/OSCORE or DTLS, reverse tunnels, attestation, secure elements
+- **v0.5:** operating a Target: safe backup and restore, Target key rotation, high availability, logging and metrics, packaging for servers, key update in long sessions
+- **v0.6:** devices and constrained networks: Rust/C implementation, CoAP/LwM2M over UDP and LoRaWAN via EDHOC/OSCORE or DTLS, reverse tunnels, per-device service permissions, attestation, secure elements
 - **v0.7:** fleet tools: daemon API and the Sentinel dashboard
 - **v1.0:** independent audit and formal model; wire format frozen
 
