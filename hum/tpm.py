@@ -1,25 +1,12 @@
-"""A small TPM 2.0 client: only the commands Hum needs to keep an identity key inside a TPM.
+"""A small TPM 2.0 client with only the commands Hum needs: create, load and sign with an
+identity key that never leaves the TPM (SPEC §5.10). It builds TPM command bytes (TCG TPM 2.0
+Library, Part 3); the TPM does all the cryptography.
 
-Hum asks the TPM to create an ECDSA P-256 signing key with the fixedTPM attribute: the private
-key is generated inside the chip and can never leave it. On disk Hum stores only the blob the
-TPM encrypted under its own storage key, which loads into that one TPM and no other. To
-sign, Hum loads the blob and hands the TPM a SHA-256 digest.
+Interfaces use tpm2-tss TCTI names: device:/dev/tpmrm0 (default), swtpm:host=HOST,port=PORT or
+swtpm:path=SOCKET, chosen with `tpm=` or HUM_TPM. swtpm must run with --flags startup-clear.
 
-This module builds and parses TPM 2.0 command bytes (TCG TPM 2.0 Library, Part 3). It
-implements no cryptography: keys, randomness and signatures all come from the TPM. It
-reaches the TPM through one of these interfaces, named with tpm2-tss's TCTI syntax:
-
-    device:/dev/tpmrm0               a hardware or firmware TPM through the Linux kernel's
-                                     resource manager (the default)
-    swtpm:host=127.0.0.1,port=2321   the swtpm software TPM, for development and testing
-    swtpm:path=/run/swtpm/data.sock  swtpm on a Unix socket
-
-Choose one with the `tpm=` argument or the HUM_TPM environment variable. swtpm must be
-started with `--flags startup-clear`, as the Linux kernel does for a real TPM.
-
-The identity key has an empty authorization value and can only sign, so no secret crosses
-the TPM interface. Commands therefore use a plain password session (TPM_RS_PW), and their
-parameters are not encrypted.
+The key has an empty authorization and only signs, so no secret crosses the interface:
+commands use a plain password session without parameter encryption.
 """
 from __future__ import annotations
 
@@ -46,8 +33,7 @@ NO_DA, RESTRICTED, DECRYPT, SIGN = 0x400, 0x10000, 0x20000, 0x40000
 
 # The identity key: generated inside the TPM, bound to it and to its parent, signing only.
 KEY_ATTRIBUTES = FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA | SIGN
-# Its parent: a storage key re-derived on demand from the TPM's owner hierarchy seed, so it
-# is the same key every time on the same TPM and exists on no other.
+# Its parent: a storage key re-derived from the owner hierarchy seed, so it exists on this TPM only.
 PARENT_ATTRIBUTES = FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA | RESTRICTED | DECRYPT
 
 MAX_RESPONSE = 8192
@@ -198,7 +184,8 @@ def parse_tcti(tcti: str) -> tuple:
         if "path" in opts:
             return ("unix", opts["path"])
         return ("tcp", opts.get("host", "localhost"), int(opts.get("port", 2321)))
-    raise ValueError(f"unknown TPM interface {tcti!r}: use device:/dev/tpmrm0 or swtpm:host=HOST,port=PORT")
+    raise ValueError(f"unknown TPM interface {tcti!r}: use device:PATH, swtpm:host=HOST,port=PORT "
+                     "or swtpm:path=SOCKET")
 
 
 def resolve_tcti(tcti=None, stored=None) -> str:
@@ -266,12 +253,10 @@ def _persistent(parent: str) -> int:
 
 
 class Tpm:
-    """One open connection to a TPM. Use it with `with`: every transient object it loads is
-    flushed from the TPM when it closes.
+    """One connection to a TPM; use it with `with` so loaded objects are flushed on close.
 
-    `parent` is "owner" (Hum's storage key, re-created from the owner hierarchy each time; needs
-    the owner authorization, which is empty on most devices) or a persistent storage key's
-    handle such as "0x81000001" (no owner authorization needed)."""
+    `parent` is "owner" (re-created each time; needs the owner authorization, empty on most
+    devices) or a persistent storage key's handle such as "0x81000001"."""
 
     def __init__(self, tcti=None, timeout: float = 30.0):
         self.tcti = resolve_tcti(tcti)

@@ -230,7 +230,7 @@ def test_cli_change_of_owner(tmp_path):
 
         (tmp_path / "history.json").write_text(hum("target", "transfer", tmp_path / "seller", old_id, "--note", "sold"))
         out = hum("audit", tmp_path / "history.json", "--key", old_key)            # the buyer checks it first
-        assert "FAIL" not in out and "1 sessions, 0 forks" in out
+        assert "FAIL" not in out and "1 session, 0 forks" in out
         assert "transferred" in hum("target", "devices", tmp_path / "seller")
 
         _, new_bundle = owner("buyer")
@@ -243,7 +243,7 @@ def test_cli_change_of_owner(tmp_path):
         out = hum("target", "import-history", tmp_path / "buyer", new_id, tmp_path / "history.json", "--key", old_key)
         assert "History verified" in out
         listing = hum("target", "devices", tmp_path / "buyer")
-        assert f"replaces {old_id[:12]}" in listing and "1 sessions, 0 forks" in listing
+        assert f"replaces {old_id[:12]}" in listing and "1 session, 0 forks" in listing
         assert "winding 1" in hum("source", "send", tmp_path / "unit-new", "hello", "new", "owner")
         wrong_key = "00" * (len(old_key) // 2)
         hum("target", "import-history", tmp_path / "buyer", new_id, tmp_path / "history.json", "--key", wrong_key,

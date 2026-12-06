@@ -1,31 +1,4 @@
-"""hum — command-line tool for Hum Targets and Sources.
-
-    hum target init DIR [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
-    hum target token DIR --address HOST:PORT [--suite x25519|p256|pq] [--hours 24] [--label TEXT]
-    hum target serve DIR [--host 127.0.0.1] [--port 7300]              an echo service, or with
-                         [--forward [NAME=]HOST:PORT ...] [--proxy-protocol] [--idle-timeout S]
-                                                     tunnels to TCP services (MQTT, HTTP, Modbus ...)
-    hum target devices DIR
-    hum target log DIR [--device ID] [--verify]
-    hum target release DIR DEVICE_ID
-    hum target head DIR [--since HEAD.json]          sign the ledger's Merkle tree head
-    hum target prove DIR SEQ                         inclusion proof for one event
-    hum target transfer DIR DEVICE_ID [--note TEXT]  close an identity for a new owner; print its history
-    hum target import-history DIR DEVICE_ID FILE --key PREVIOUS_TARGET_KEY
-
-    hum source enroll DIR BUNDLE [--anchor software|tpm] [--tpm TCTI] [--key-type ed25519|p256]
-                                 [--replaces OLD_DIR]   new owner: new key, linked to the old one
-    hum source send DIR MESSAGE... [--full]
-    hum source tunnel DIR [HOST:]PORT[=NAME] ... [--idle-timeout S]
-                                                     local ports carried to the Target's services
-    hum source status DIR
-
-    hum tpm check [--tpm TCTI]
-    hum audit FILE --key TARGET_KEY [--previous HEAD.json]   check heads and proofs offline
-
-TCTI names a TPM 2.0: device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT. The HUM_TPM
-environment variable sets it too.
-"""
+"""The `hum` command. `hum --help` lists the commands; README.md walks through them."""
 from __future__ import annotations
 
 import argparse
@@ -37,16 +10,18 @@ import sys
 import time
 
 from . import __version__, merkle
-from .anchors import ANCHOR_KINDS
-from .crypto import KEY_TYPE_NAMES, P256, SUITE_ALIASES, get_suite, verify
+from .anchors import ANCHOR_KINDS, TpmAnchor
+from .crypto import KEY_TYPE_NAMES, KEY_TYPES, P256, SUITE_ALIASES, get_suite, verify
 from .ledger import ACTIVE, event_leaf
 from .net import connect, enroll, serve
 from .source import Device, Rejected
 from .target import Target
 from .tpm import Tpm, TpmError
+from .tunnel import TUNNEL_IDLE_TIMEOUT, Tunnel, parse_forwards, parse_listens, serve_tunnels
 from .wire import ProtocolError
 
-KEY_TYPES = {"ed25519": 1, "p256": 2}
+LOOPBACK = ("127.0.0.1", "::1", "localhost")
+TPM_HELP = "which TPM: device:/dev/tpmrm0 (default), swtpm:host=HOST,port=PORT or swtpm:path=SOCKET"
 
 
 def _when(ts) -> str:
@@ -92,7 +67,6 @@ def target_serve(a):
 
     async def main():
         if a.forward:
-            from .tunnel import parse_forwards, serve_tunnels
             forwards = parse_forwards(a.forward)
             _log_to_stdout()
             server = await serve_tunnels(t, forwards, a.host, a.port, proxy_protocol=a.proxy_protocol,
@@ -181,7 +155,7 @@ def target_prove(a):
 
 
 def audit(a):
-    """Verify signed heads, consistency and inclusion proofs with nothing but the Target's key."""
+    """Check a head, consistency proof, inclusion proof or history certificate offline."""
     doc = _read_json(a.file)
     head = doc.get("head", doc)
     key = bytes.fromhex(a.key)
@@ -229,8 +203,12 @@ def audit(a):
 def _history_text(h: dict) -> str:
     ev = h.get("events", {})
     sessions = sum(n for kind, n in ev.items() if kind.startswith("session") or kind == "resumed")
-    return (f"{sessions} sessions, {ev.get('fork detected', 0)} forks, {ev.get('enrolled', 0)} enrollments, "
-            f"{h['status_before']} until transferred")
+    return (f"{_count(sessions, 'session')}, {_count(ev.get('fork detected', 0), 'fork')}, "
+            f"{_count(ev.get('enrolled', 0), 'enrollment')}, {h['status_before']} until transferred")
+
+
+def _count(n: int, noun: str) -> str:
+    return f"{n} {noun}" if n == 1 else f"{n} {noun}s"
 
 
 def target_transfer(a):
@@ -249,7 +227,7 @@ def target_import_history(a):
 
 def target_release(a):
     Target.open(a.dir).release(a.device_id, a.reason)
-    print(f"Released {a.device_id}. It must enroll again with a new token.")
+    print(f"Released {a.device_id}. It must enroll again with a new bundle.")
 
 
 # ------------------------------------------------------------------ source commands
@@ -289,7 +267,6 @@ def source_send(a):
 
 
 def source_tunnel(a):
-    from .tunnel import Tunnel, parse_listens
     dev = Device.load(a.dir)
     listens = parse_listens(a.listen)
     _log_to_stdout()
@@ -300,7 +277,7 @@ def source_tunnel(a):
             got = await tunnel.listen(host, port, name)
             print(f"Tunnel {host}:{got} -> {name or '(default service)'} at {dev.state['target']['address']}",
                   flush=True)
-        if any(host not in ("127.0.0.1", "::1", "localhost") for host, _, _ in listens):
+        if any(host not in LOOPBACK for host, _, _ in listens):
             print("Warning: listening beyond loopback; anyone who can reach it uses this device's identity.",
                   file=sys.stderr)
         try:
@@ -321,7 +298,6 @@ def source_status(a):
 # ------------------------------------------------------------------ tpm commands
 def tpm_check(a):
     """Reach the TPM, make a throwaway identity key, sign with it and check the signature."""
-    from .anchors import TpmAnchor
     with Tpm(a.tpm) as t:
         info = t.describe()
     print(f"TPM {info['family']} (revision {info['revision']:g}) at {info['interface']}")
@@ -336,7 +312,7 @@ def tpm_check(a):
 def _anchor_args(c):
     c.add_argument("--anchor", choices=ANCHOR_KINDS, default="software",
                    help="where the identity key lives (tpm: a TPM 2.0, key type p256)")
-    c.add_argument("--tpm", help="which TPM: device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT")
+    c.add_argument("--tpm", help=TPM_HELP)
     c.add_argument("--key-type", choices=KEY_TYPES, help="ed25519 (software default) or p256")
 
 
@@ -358,14 +334,14 @@ def main(argv=None):
                    help="carry device tunnels to this TCP service (repeat for several named services)")
     c.add_argument("--proxy-protocol", action="store_true",
                    help="tell each service the device's address and ID with a PROXY protocol v2 header")
-    c.add_argument("--idle-timeout", type=float, default=600, metavar="S",
-                   help="close a tunnel after S seconds without traffic (0: never; default 600)")
+    c.add_argument("--idle-timeout", type=float, default=TUNNEL_IDLE_TIMEOUT, metavar="S",
+                   help=f"close a tunnel after S seconds without traffic (0: never; default {TUNNEL_IDLE_TIMEOUT:g})")
     c.set_defaults(fn=target_serve)
     c = t.add_parser("devices", help="list enrolled devices"); c.add_argument("dir"); c.set_defaults(fn=target_devices)
     c = t.add_parser("log", help="show or verify the event log")
     c.add_argument("dir"); c.add_argument("--device"); c.add_argument("--limit", type=int, default=50)
     c.add_argument("--verify", action="store_true"); c.set_defaults(fn=target_log)
-    c = t.add_parser("release", help="clear a quarantined device so it can enroll again")
+    c = t.add_parser("release", help="retire a device's identity, e.g. after a fork; it can then enroll again")
     c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("--reason", default=""); c.set_defaults(fn=target_release)
     c = t.add_parser("head", help="sign and print the ledger's Merkle tree head")
     c.add_argument("dir"); c.add_argument("--since", metavar="HEAD.json", help="add a consistency proof from this earlier head")
@@ -393,16 +369,17 @@ def main(argv=None):
     c.add_argument("dir"); c.add_argument("listen", nargs="+", metavar="[HOST:]PORT[=NAME]",
                                           help="local port to accept on (loopback unless a host is given), "
                                                "and the Target's service name for it")
-    c.add_argument("--idle-timeout", type=float, default=600, metavar="S",
-                   help="close a tunnel after S seconds without traffic (0: never; default 600)")
+    c.add_argument("--idle-timeout", type=float, default=TUNNEL_IDLE_TIMEOUT, metavar="S",
+                   help=f"close a tunnel after S seconds without traffic (0: never; default {TUNNEL_IDLE_TIMEOUT:g})")
     c.set_defaults(fn=source_tunnel)
     c = s.add_parser("status", help="show this device"); c.add_argument("dir"); c.set_defaults(fn=source_status)
 
     s = sub.add_parser("tpm", help="check a TPM 2.0 for use as an anchor").add_subparsers(dest="cmd", required=True)
     c = s.add_parser("check", help="reach the TPM and test signing with a key inside it")
-    c.add_argument("--tpm", help="device:/dev/tpmrm0 (default) or swtpm:host=HOST,port=PORT"); c.set_defaults(fn=tpm_check)
+    c.add_argument("--tpm", help=TPM_HELP); c.set_defaults(fn=tpm_check)
 
-    c = sub.add_parser("audit", help="verify a signed head or proof offline, with only the Target's public key")
+    c = sub.add_parser("audit", help="verify a signed head, proof or history certificate offline, with only the "
+                       "Target's public key")
     c.add_argument("file"); c.add_argument("--key", required=True, help="the Target's public key (hex)")
     c.add_argument("--previous", metavar="HEAD.json", help="an earlier head this one must extend")
     c.set_defaults(fn=audit)

@@ -1,19 +1,8 @@
-"""Hum wire format.
+"""Hum wire format (SPEC §5.4): b"HUM" | version | type | fields.
 
-Every message is
-
-    b"HUM" | version (1 byte) | type (1 byte) | fields
-
-and every message type has a fixed list of fields, so a message has exactly one encoding.
-That matters because signatures and MACs are computed over encoded bytes: there is never a
-second way to write the same message.
-
-Field kinds:
-    u8      one byte
-    u64     8 bytes, big-endian
-    fixed:n exactly n bytes
-    var     2-byte length + up to MAX_VAR bytes   (keys, signatures)
-    blob    4-byte length + up to MAX_BLOB bytes  (encrypted application records)
+Each message type has a fixed field list, so a message has exactly one encoding, which matters
+because signatures and MACs cover encoded bytes. Field kinds: u8, u64 (big-endian), fixed n
+bytes, var (2-byte length, keys and signatures), blob (4-byte length, encrypted records).
 """
 from __future__ import annotations
 
@@ -31,18 +20,18 @@ class ProtocolError(Exception):
 
 
 class Msg(IntEnum):
-    ENROLL_HELLO = 1   # Source -> Target: first contact, with enrollment token id and device key
-    HELLO = 2           # Source -> Target: start a session
-    CHALLENGE = 3       # Target -> Source: ephemeral key, challenge nonce, Target signature
-    ENROLL_PROOF = 4   # Source -> Target: device signature + token MAC
-    PROOF = 5           # Source -> Target: winding count, device signature + winding MAC
-    ACK = 6             # Target -> Source: signed State Acknowledgment (the new winding count)
-    REJECT = 7          # Target -> Source: generic refusal
-    RECORD = 8          # either way: an encrypted application record
-    RESUME = 9          # Source -> Target: resume from a Checkpoint Token (instead of HELLO)
-    RESUME_PROOF = 10   # Source -> Target: winding count, checkpoint binder + winding MAC (no signature)
-    CHECKPOINT = 11     # Target -> Source, inside the session at Sign-off: signed Checkpoint Token
-    SUCCESSION_PROOF = 12  # Source -> Target: ENROLL_PROOF plus a signature by the key this one replaces
+    ENROLL_HELLO = 1       # Source -> Target: device key and enrollment token id
+    HELLO = 2              # Source -> Target: start a session
+    CHALLENGE = 3          # Target -> Source: key share, nonce, Target signature
+    ENROLL_PROOF = 4       # Source -> Target: device signature + token MAC
+    PROOF = 5              # Source -> Target: winding count, device signature + winding MAC
+    ACK = 6                # Target -> Source: signed State Acknowledgment (new winding count)
+    REJECT = 7             # Target -> Source: refusal
+    RECORD = 8             # either way: an encrypted record
+    RESUME = 9             # Source -> Target: HELLO that resumes from a Checkpoint Token
+    RESUME_PROOF = 10      # Source -> Target: winding count, checkpoint binder + winding MAC
+    CHECKPOINT = 11        # Target -> Source, inside the session: signed Checkpoint Token
+    SUCCESSION_PROOF = 12  # Source -> Target: ENROLL_PROOF, also signed by the key it replaces
 
 
 SCHEMA = {
@@ -67,8 +56,7 @@ SCHEMA = {
 REJECT_RETRY_LATER = 1   # rate limited
 REJECT_DENIED = 2        # anything else
 
-# PROOF flags
-FLAG_RETRY = 1           # "my last attempt from this winding state was never acknowledged"
+FLAG_RETRY = 1           # PROOF flag: the last attempt from this winding state was never acknowledged
 
 
 def encode(mtype: Msg, **fields) -> bytes:

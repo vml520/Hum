@@ -1,20 +1,8 @@
-"""The Source: a headless device that enrolls with a Target and then proves itself each session.
+"""The Source: a device that enrolls with a Target, then proves itself in each session.
 
-A device directory holds:
-    device.key    the identity key, with a software anchor (mode 0600), or
-    device.tpmkey the TPM-encrypted identity key, with a TPM anchor (useless on any other TPM)
-    device.json   cipher suite, the Target's pinned public key and address, and the current
-                  winding (k, w)
-
-The Target's public key comes from the enrollment bundle and is pinned: a Target that can't
-sign with that key is refused before the device reveals anything. A new winding state is
-saved (atomically) only after the Target's signed acknowledgment arrives; if anything goes
-wrong before that, the device keeps its previous state, which the Target accepts once more.
-
-A Checkpoint Token from Sign-off lets the next connection resume without the device signing.
-It is a bearer secret, so it is kept where the identity key is no better protected: in
-device.json with a software anchor (whose key file sits beside it anyway), and only in memory
-with a TPM anchor, so that copying the device's files never lets anyone around the TPM.
+A device directory holds device.key (software anchor) or device.tpmkey (TPM anchor), and
+device.json: the suite, the Target's pinned key and address, and the winding. The rules the
+device follows are in SPEC §5.8.
 """
 from __future__ import annotations
 
@@ -26,22 +14,21 @@ from pathlib import Path
 from typing import Optional
 
 from . import winding
-
-try:
-    import fcntl
-except ImportError:          # Windows: fall back to a per-process lock
-    fcntl = None
-_LOCAL_LOCKS: set = set()
 from .anchors import anchor_path, load_anchor, new_anchor, write_private
 from .crypto import KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_finish, kx_start, sig_input, verify
 from .session import Session, checkpoint_secret, derive_keys, resumption_binder
 from .target import BUNDLE_PREFIX, checkpoint_sig_input
 from .wire import FLAG_RETRY, REJECT_DENIED, Msg, ProtocolError, decode, encode
 
+try:
+    import fcntl
+except ImportError:          # Windows: only the per-process lock below
+    fcntl = None
+_LOCAL_LOCKS: set = set()
+
 
 class DeviceBusy(Exception):
-    """Another handshake for this device is already running. Each handshake reads and then
-    replaces the winding state, so a device runs one at a time; try again when it finishes."""
+    """Another handshake for this device is running (a device runs one at a time); try again."""
 
 
 class _HandshakeLock:
@@ -105,18 +92,15 @@ class Device:
         self.dir = Path(directory)
         self.anchor = anchor
         self.state = state
-        # Checkpoints go to disk only if the identity key is on disk too (see the module notes).
+        # A Checkpoint Token is a bearer secret: on disk only if the key is on disk too (SPEC §5.8).
         self.persist_checkpoints = getattr(anchor, "kind", None) == "software"
         self._checkpoint = None
 
     # -------------------------------------------------------------- files
     @classmethod
     def create(cls, directory, bundle: str, key_type=None, anchor="software", tpm=None) -> tuple:
-        """Make a new device identity for an enrollment bundle. Returns (device, token info);
-        the token is kept in memory only and used by the enrollment handshake.
-
-        anchor: "software" (a key file; Ed25519 unless key_type is P-256), "tpm" (a key inside
-        the TPM 2.0 at `tpm`, see tpm.py), or a ready anchor object, which the caller keeps."""
+        """A new identity for an enrollment bundle. Returns (device, token info for enroll()).
+        anchor: "software" (Ed25519 unless key_type is P-256), "tpm", or an anchor object."""
         b = parse_bundle(bundle)
         get_suite(b["suite"])
         d = Path(directory)
@@ -145,8 +129,8 @@ class Device:
         write_private(self.dir / "device.json", json.dumps(self.state, indent=2).encode())
 
     def reload(self) -> None:
-        """Re-read the saved state. Every handshake starts with this (under the device lock), so
-        several processes or Device objects for one device never act on a stale winding."""
+        """Re-read the saved state; each handshake does this under the device lock, so no process
+        acts on a stale winding."""
         path = self.dir / "device.json"
         if path.exists():
             self.state = json.loads(path.read_text())
@@ -172,8 +156,7 @@ class Device:
         return winding.Winding(w["k"], base64.b64decode(w["w"])) if w else None
 
     def commit(self, k: int, w: bytes) -> None:
-        """Save a new winding state (after the Target's signed acknowledgment). Any checkpoint
-        was for an earlier state, so it goes too."""
+        """Save a new winding state after a signed ACK; any checkpoint was for an older state."""
         self.state["winding"] = {"k": k, "w": base64.b64encode(w).decode(), "pending": False}
         self._checkpoint = None
         self.state.pop("checkpoint", None)
@@ -192,8 +175,7 @@ class Device:
                 "secret": base64.b64decode(c["secret"])}
 
     def accept_checkpoint(self, session: Session, data: bytes) -> dict:
-        """Check a CHECKPOINT message from Sign-off and keep it for the next connection.
-        Raises DeviceBusy if a handshake for this device is running right now."""
+        """Verify a CHECKPOINT from Sign-off and keep it. Raises DeviceBusy during a handshake."""
         _, f = decode(data, Msg.CHECKPOINT)
         body = encode(Msg.CHECKPOINT, ticket=f["ticket"], k=f["k"], expires=f["expires"], sig=b"")
         tk = self.state["target"]
@@ -225,8 +207,8 @@ class Device:
             self._save()
 
     def mark_pending(self) -> bool:
-        """Record, before a proof is sent, that an attempt from the current state is in flight.
-        Returns whether an earlier attempt from this state was never acknowledged."""
+        """Record that a proof from the current state is about to be sent. Returns whether an
+        earlier one from this state was never acknowledged (the RETRY flag)."""
         w = self.state["winding"]
         was = bool(w.get("pending"))
         if not was:
@@ -236,9 +218,8 @@ class Device:
 
     # -------------------------------------------------------------- handshakes
     def enroll_handshake(self, token_info: dict, replaces=None) -> "SourceHandshake":
-        """Enrollment. `replaces`: the anchor (or Device) of an identity this device held before,
-        e.g. under a previous owner. Its key signs once, inside this enrollment, to prove this
-        new identity belongs to the same device; afterwards call retire() on the old Device."""
+        """Enrollment. `replaces`: the Device or anchor of this device's previous identity, whose
+        key signs once to link the two (SPEC §5.12); retire() the old Device afterwards."""
         if isinstance(replaces, Device):
             replaces = replaces.anchor
         hs = SourceHandshake(self, "enrollment", token_info)
@@ -246,8 +227,7 @@ class Device:
         return hs
 
     def retire(self) -> None:
-        """Destroy this identity on the device: its key file (or TPM key blob) and its state.
-        Use after it has been replaced (see enroll_handshake) or released by its Target."""
+        """Destroy this identity's files (key or TPM key blob, and state), e.g. once replaced."""
         lock = _HandshakeLock(self.dir)
         lock.acquire()
         try:
@@ -293,8 +273,7 @@ class Device:
 
 
 class SourceHandshake:
-    """Device side of an enrollment or session handshake: hello() -> send; on_challenge(reply) -> send;
-    on_ack(reply) -> Session."""
+    """Device side of a handshake: send hello(), then on_challenge(reply), then on_ack(reply) -> Session."""
 
     def __init__(self, device: Device, mode: str, token_info: Optional[dict] = None):
         self.dev, self.mode, self.token_info = device, mode, token_info
@@ -367,12 +346,9 @@ class SourceHandshake:
             self._fail(ProtocolError("the Target's signature is wrong: not the Target this device enrolled with"))
         self.transcript.absorb(data)
         self.z = kx_finish(self.dev.suite, self.kx, f["eph"])
-        # The MAC is computed first and the signature then covers it, so nobody on the network
-        # can alter the MAC without breaking the signature.
+        # Each MAC is computed first, so the signature (or binder) covers it.
         if self.mode == "enrollment" and self.predecessor is not None:
-            # The old key signs this transcript (which holds the new key and the token MAC), then
-            # the new key signs everything including that: "the holder of the old key is the
-            # holder of the new one, in this very enrollment".
+            # The old key signs too, after the MAC and before the new key (SPEC §5.12).
             old = self.predecessor
             prev = {"prev_key_type": old.key_type, "prev_pub": old.public_bytes()}
             th_mac = self.transcript.peek(encode(Msg.SUCCESSION_PROOF, sig=b"", mac=bytes(32), prev_sig=b"", **prev))

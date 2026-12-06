@@ -17,5 +17,5 @@ from .tunnel import Tunnel, serve_tunnels
 from .wire import ProtocolError
 
 __all__ = ["Target", "Policy", "Device", "DeviceBusy", "Rejected", "ResumeDeclined", "SoftwareAnchor", "TpmAnchor",
-           "TpmError", "serve", "serve_channels", "enroll", "connect", "Channel", "Tunnel", "serve_tunnels",
+           "TpmError", "serve", "serve_channels", "enroll", "connect", "Channel", "Tunnel", "serve_tunnels", "merkle",
            "ProtocolError", "__version__"]

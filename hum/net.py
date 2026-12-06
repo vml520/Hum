@@ -1,18 +1,10 @@
-"""Hum over TCP (asyncio): length-prefixed frames carrying the handshake, then encrypted records.
+"""Hum over TCP (asyncio): length-prefixed frames carrying the handshake, then encrypted records,
+each starting with a record type byte (SPEC §5.4).
 
-    serve(target, handler)   run a Target; handler(device_id, data) -> reply bytes or None
-    serve_channels(target, on_channel)
-                             run a Target; on_channel(channel) owns each session (tunnels use this)
-    enroll(device, token)    enroll once (the first handshake)
-    connect(device)          open a session and return an encrypted Channel; resumes from a
-                             Checkpoint Token when the device holds one
-    channel.export(label)    keying material for the application, the same at both ends
-    channel.sign_off()       end a session gracefully and receive a Checkpoint Token
-
-Inside the encrypted channel each record starts with one type byte: data, close, sign-off
-request (device to Target), checkpoint (Target to device), end of data (a half-close: "I will
-send no more data", the other direction stays open) and open (names the service a tunnel
-connection is for; see tunnel.py).
+    serve(target, handler)              a Target with a message service
+    serve_channels(target, on_channel)  a Target that hands each session to on_channel
+    enroll(device, token)               the first handshake
+    connect(device)                     a session, resumed when the device holds a Checkpoint Token
 """
 from __future__ import annotations
 
@@ -45,7 +37,7 @@ async def write_frame(writer: asyncio.StreamWriter, data: bytes) -> None:
 
 
 def split_address(address: str, default_port: int = 7300) -> tuple:
-    """"host:port", "[v6addr]:port" or "host" -> (host, port)."""
+    """Split "host:port", "[v6addr]:port" or "host" into (host, port)."""
     host, _, port = address.rpartition(":")
     if not port.isdigit() or (host.startswith("[") != host.endswith("]")) or (":" in host and not host.startswith("[")):
         host, port = address, str(default_port)
@@ -73,14 +65,8 @@ class Channel:
         """Whether this session was resumed from a Checkpoint Token."""
         return self.session.resumed
 
-    @property
-    def peer_address(self) -> str:
-        peer = self.writer.get_extra_info("peername")
-        return peer[0] if peer else ""
-
     def export(self, label: Union[str, bytes], context: bytes = b"", length: int = 32) -> bytes:
-        """Keying material for the application, identical at both ends of this session and
-        unknown to anyone else (see Session.export)."""
+        """Keying material for the application (see Session.export)."""
         return self.session.export(label, context, length)
 
     async def send(self, data: bytes) -> None:
@@ -125,13 +111,11 @@ class Channel:
         return body
 
     async def sign_off(self, timeout: float = HANDSHAKE_TIMEOUT) -> bool:
-        """Device side: end the session gracefully, asking the Target for a Checkpoint Token
-        so the next connect() can resume without the device signing. Read any replies you want
-        before calling this: data still arriving is discarded. Returns whether a token was
-        received (the Target issues none if this session has been overtaken by another)."""
+        """Device side: end the session and ask for a Checkpoint Token, so the next connect()
+        resumes without signing. Data still arriving is discarded. Returns whether a token came."""
         if self.device is None:
             raise RuntimeError("only the device side of a channel signs off")
-        await write_frame(self.writer, self.session.seal(_SIGN_OFF))
+        await self._control(_SIGN_OFF)
         got = False
         try:
             while True:
@@ -153,7 +137,7 @@ class Channel:
     async def close(self) -> None:
         try:
             if not self.session.closed and not self.writer.is_closing():
-                await write_frame(self.writer, self.session.seal(_CLOSE))
+                await self._control(_CLOSE)
         except (ConnectionError, ProtocolError):
             pass
         self.writer.close()
@@ -168,9 +152,8 @@ ChannelHandler = Callable[[Channel], Awaitable[None]]
 
 
 async def serve_channels(target: Target, on_channel: ChannelHandler, host: str = "127.0.0.1", port: int = 7300):
-    """Run a Target. Each authenticated session is handed to on_channel(channel), which owns
-    it until it returns; the channel is closed afterwards. A sign-off request is answered
-    inside channel.recv(), which then reports the end of the session (None)."""
+    """Run a Target that hands each authenticated session to on_channel(channel) and closes it
+    when that returns. Sign-off requests are answered inside channel.recv()."""
     async def on_connection(reader, writer):
         peer = writer.get_extra_info("peername")
         hs = target.handshake(peer[0] if peer else "")
@@ -230,16 +213,14 @@ async def _handshake(device: Device, hs, address: Optional[str]) -> Channel:
 
 
 async def enroll(device: Device, token_info: dict, address: Optional[str] = None, replaces=None) -> Channel:
-    """Enrollment: register this device with its Target. Returns the first session.
-    replaces: the Device (or anchor) of the identity this one succeeds, e.g. under a previous
-    owner; its key signs once to link the two. Retire it afterwards."""
+    """Enroll this device with its Target; returns the first session. `replaces`: see
+    Device.enroll_handshake."""
     return await _handshake(device, device.enroll_handshake(token_info, replaces), address)
 
 
 async def connect(device: Device, address: Optional[str] = None, resume: bool = True) -> Channel:
-    """Session: prove this device and open an encrypted session. If the device holds a
-    Checkpoint Token from Sign-off (and resume is True), resume from it first; if the Target
-    declines it, fall back to a full session on a new connection."""
+    """Open a session. With a Checkpoint Token (and resume=True) it resumes, falling back to a
+    full session if the Target declines the token."""
     cp = device.checkpoint
     if resume and cp and cp["expires"] > time.time():
         try:

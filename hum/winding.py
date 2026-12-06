@@ -1,22 +1,9 @@
-"""The winding: a device's authentication history, counted and chained.
+"""The winding: a device's authentication history (SPEC §3, §5.6).
 
-Each successful session turns the winding once:
-
-    k(n+1) = k(n) + 1
-    w(n+1) = HKDF(salt = w(n), ikm = Z, info = "winding advance" || transcript)
-
-where Z is the fresh secret from that session's key exchange. HKDF is non-linear and
-one-way: from w(n+1) nobody can work back to w(n), and nobody can compute w(n+1) without
-both w(n) and Z, which only the two ends of that session know. So the current winding state
-is proof of the device's whole history with the Target.
-
-To authenticate, a device proves two things:
-    who it is            a signature with its identity key (anchor)
-    where it stands      a MAC with its current winding state w(n), over the transcript
-
-If an identity is ever copied, the copy and the original can each authenticate once from the
-same state, after which their histories differ. The next time the other one authenticates,
-its winding doesn't match and the Target sees the fork (see target.py).
+Each session turns it once: k becomes k + 1 and w becomes HKDF(salt = w, ikm = Z,
+"winding advance" || transcript), where Z is the session's key-exchange secret. The state is
+one-way and needs Z, so it proves the device's history; a copied identity soon has a second
+history, which the Target detects as a fork (SPEC §5.9).
 """
 from __future__ import annotations
 

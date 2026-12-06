@@ -1,22 +1,9 @@
-"""The ledger's Merkle tree: the construction Certificate Transparency uses (RFC 9162 §2.1).
+"""The ledger's Merkle tree, built as in Certificate Transparency (RFC 9162 §2.1), with
+inclusion and consistency proofs and Target-signed tree heads (SPEC §5.11).
 
-Every ledger event is a leaf. The Target signs *tree heads* (size, time, root hash) with its
-identity key. With a signed head, anyone holding the Target's public key can check, using a
-handful of hashes and no access to the ledger:
-
-    inclusion     that a given event is in the log           (proof size: log2(n) hashes)
-    consistency   that a later log extends an earlier one    (nothing was edited or removed)
-
-So an auditor who keeps the heads it has seen can later prove whether the log was only ever
-appended to, even against the Target's own operator.
-
-    leaf hash   SHA-256(0x00 || leaf)
-    node hash   SHA-256(0x01 || left || right)
-    MTH(D[n])   split at k, the largest power of two smaller than n
-
-The tree code takes `get(level, index)`, which returns the hash of the complete subtree of
-2**level leaves starting at leaf index * 2**level. The ledger stores those subtrees, so roots
-and proofs cost O(log n) lookups.
+The tree functions take `get(level, index)`: the hash of the complete subtree of 2**level
+leaves that starts at leaf index * 2**level. The ledger stores those subtrees, so roots and
+proofs take O(log n) lookups.
 """
 from __future__ import annotations
 
@@ -155,7 +142,7 @@ def verify_head(key_type: int, target_pub: bytes, size: int, timestamp_ms: int, 
 
 
 class MemoryTree:
-    """A Merkle tree over leaf hashes held in memory (for tests and offline tools)."""
+    """A Merkle tree held in memory (the ledger rebuilds one to check its stored tree)."""
 
     def __init__(self, leaves=()):
         self.levels: list = [[]]

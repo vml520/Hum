@@ -1,19 +1,6 @@
-"""Cryptographic building blocks. Hum uses only standard, widely reviewed algorithms, all
-from the `cryptography` package (pyca): nothing in this file is new cryptography.
-
-Cipher suites are fixed per device at enrollment and are never negotiated afterwards, so there
-is nothing for an attacker to downgrade.
-
-    1  HUM_X25519_CHACHA20POLY1305_SHA256         default
-    2  HUM_P256_AES256GCM_SHA256                  only FIPS-approved algorithms
-    3  HUM_X25519MLKEM768_CHACHA20POLY1305_SHA256 hybrid post-quantum key exchange
-                                                  (X25519 + ML-KEM-768, FIPS 203)
-
-Identity key types (what a device or Target signs with):
-
-    1  Ed25519
-    2  ECDSA P-256 with SHA-256 (what TPMs and most secure elements support)
-"""
+"""Cryptographic building blocks, all standard primitives from the `cryptography` package:
+hashing, HKDF and HMAC, the transcript, identity keys and each cipher suite's key exchange
+(SPEC §5.1-5.3)."""
 from __future__ import annotations
 
 import hashlib
@@ -58,9 +45,8 @@ def mac_equal(a: bytes, b: bytes) -> bool:
 # ------------------------------------------------------------------ transcript
 
 class Transcript:
-    """A running hash of every handshake message, in order. Signatures and MACs cover the
-    transcript, which ties each proof to this exact conversation: its ephemeral keys, nonces,
-    suite and identities. That is what defeats replay and man-in-the-middle attacks."""
+    """A running hash of the handshake messages. Signatures and MACs cover it, which binds them
+    to this conversation."""
 
     def __init__(self, label: bytes):
         self.h = sha256(PROTOCOL + b" transcript " + label)
@@ -74,8 +60,7 @@ class Transcript:
 
 
 def sig_input(role: bytes, transcript_hash: bytes) -> bytes:
-    """What gets signed. The role label keeps a signature made for one step from being
-    usable at any other step."""
+    """What gets signed: a role label, so a signature counts only for its own step, and a hash."""
     return PROTOCOL + b" sig " + role + b"\x00" + transcript_hash
 
 
@@ -84,6 +69,7 @@ def sig_input(role: bytes, transcript_hash: bytes) -> bytes:
 ED25519 = 1
 P256 = 2
 KEY_TYPE_NAMES = {ED25519: "ed25519", P256: "p256"}
+KEY_TYPES = {name: key_type for key_type, name in KEY_TYPE_NAMES.items()}
 
 
 def load_public_key(key_type: int, raw: bytes):
@@ -102,7 +88,8 @@ def load_public_key(key_type: int, raw: bytes):
 
 
 def public_key_bytes(pub) -> bytes:
-    if isinstance(pub, Ed25519PublicKey):
+    """Raw bytes for Ed25519 and X25519 keys, an uncompressed point for P-256."""
+    if isinstance(pub, (Ed25519PublicKey, X25519PublicKey)):
         return pub.public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
     return pub.public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
 
@@ -120,8 +107,7 @@ def verify(key_type: int, pub_raw: bytes, sig: bytes, msg: bytes) -> bool:
 
 
 def device_id(key_type: int, pub_raw: bytes) -> bytes:
-    """A device's ID is a hash of its public key, so an ID can't be claimed by anyone
-    who doesn't hold the matching private key."""
+    """A hash of the public key, so only the key's holder can claim the ID."""
     return sha256(PROTOCOL + b" device id", bytes([key_type]), pub_raw)[:16]
 
 
@@ -132,14 +118,12 @@ class Suite:
     id: int
     name: str
     aead: type
-    fips: bool
-    post_quantum: bool
 
 
 SUITES = {
-    1: Suite(1, "HUM_X25519_CHACHA20POLY1305_SHA256", ChaCha20Poly1305, False, False),
-    2: Suite(2, "HUM_P256_AES256GCM_SHA256", AESGCM, True, False),
-    3: Suite(3, "HUM_X25519MLKEM768_CHACHA20POLY1305_SHA256", ChaCha20Poly1305, False, True),
+    1: Suite(1, "HUM_X25519_CHACHA20POLY1305_SHA256", ChaCha20Poly1305),
+    2: Suite(2, "HUM_P256_AES256GCM_SHA256", AESGCM),
+    3: Suite(3, "HUM_X25519MLKEM768_CHACHA20POLY1305_SHA256", ChaCha20Poly1305),
 }
 SUITE_ALIASES = {"x25519": 1, "p256": 2, "pq": 3, "hybrid": 3}
 
@@ -174,7 +158,7 @@ def _p256(priv, raw: bytes) -> bytes:
 
 
 def _mlkem():
-    from cryptography.hazmat.primitives.asymmetric import mlkem   # needs cryptography >= 47
+    from cryptography.hazmat.primitives.asymmetric import mlkem   # loaded only for suite 3
     return mlkem
 
 
@@ -183,9 +167,9 @@ def kx_start(suite_id: int):
     get_suite(suite_id)
     if suite_id == 2:
         priv = ec.generate_private_key(ec.SECP256R1())
-        return priv, priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint)
+        return priv, public_key_bytes(priv.public_key())
     x = X25519PrivateKey.generate()
-    xpub = x.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    xpub = public_key_bytes(x.public_key())
     if suite_id == 1:
         return x, xpub
     k = _mlkem().MLKEM768PrivateKey.generate()
@@ -197,10 +181,9 @@ def kx_respond(suite_id: int, share: bytes):
     get_suite(suite_id)
     if suite_id == 2:
         priv = ec.generate_private_key(ec.SECP256R1())
-        z = _p256(priv, share)
-        return priv.public_key().public_bytes(serialization.Encoding.X962, serialization.PublicFormat.UncompressedPoint), z
+        return public_key_bytes(priv.public_key()), _p256(priv, share)
     x = X25519PrivateKey.generate()
-    xpub = x.public_key().public_bytes(serialization.Encoding.Raw, serialization.PublicFormat.Raw)
+    xpub = public_key_bytes(x.public_key())
     if suite_id == 1:
         return xpub, _x25519(x, share)
     if len(share) != 32 + 1184:

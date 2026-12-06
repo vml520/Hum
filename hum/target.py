@@ -1,33 +1,7 @@
-"""The Target: issues enrollment tokens, verifies Sources, keeps the ledger, opens sessions.
+"""The Target: issues enrollment bundles, verifies devices, keeps the ledger, opens sessions.
 
-Message handling is "sans-IO": TargetHandshake takes bytes in and gives bytes out, so the
-same logic runs over TCP (net.py), any other transport, or directly in tests.
-
-Winding rule (see winding.py). The ledger keeps each device's current winding (k, w) and the
-one before it. A device may prove either:
-    the current state   -> normal session
-    the previous state  -> only together with the RETRY flag, which the device sets when its
-                           last attempt from that state was never acknowledged (power loss,
-                           dropped connection). We accept once more from that state.
-Anything else, from a party holding the device's identity key, means two histories exist for
-one identity: a copy has been made. That is a fork, and the device is quarantined until an
-operator releases it and it is enrolled again. (An honest device presenting the previous
-state without the RETRY flag never tried to advance, so someone else did.)
-
-Sign-off and resumption. At the end of a session a device may sign off: the Target issues a
-signed Checkpoint Token whose secret both ends derive from the session. The device's next
-connection can then resume: a MAC with that secret takes the place of the device's signature
-(the slow step on TPMs and secure elements), while the Target still signs, the key exchange is
-fresh, and the winding turns and is checked exactly as in a full session. A checkpoint is
-single-use, expires (Policy.checkpoint_lifetime), and only works from the winding count it was
-issued at, so any other session, a fork, a release or a re-enrollment revokes it.
-
-Change of owner. transfer() closes an identity and returns a history certificate: the
-"transferred" ledger event (key, status, counts of every kind of event) with a signed Merkle
-head and an inclusion proof. The device then enrolls with its new owner under a brand-new key,
-and its old key signs once inside that enrollment (SUCCESSION_PROOF), proving both keys belong
-to one device. The new owner's Target records that link, and import_history() accepts the
-certificate only for the identity the device proved it held.
+TargetHandshake is sans-IO (bytes in, bytes out), so any transport can carry it. The rules it
+applies are in SPEC: winding checks, forks and resumption in §5.9, change of owner in §5.12.
 """
 from __future__ import annotations
 
@@ -42,7 +16,7 @@ from typing import Optional
 
 from . import merkle, winding
 from .anchors import anchor_exists, anchor_path, load_anchor, new_anchor, write_private
-from .crypto import (KEY_TYPE_NAMES, Transcript, device_id, get_suite, kx_respond, sha256,
+from .crypto import (KEY_TYPE_NAMES, KEY_TYPES, Transcript, device_id, get_suite, kx_respond, sha256,
                      load_public_key, mac_equal, sig_input, verify)
 from .ledger import ACTIVE, QUARANTINED, RELEASED, TRANSFERRED, DeviceRecord, Ledger, event_leaf
 from .session import Session, checkpoint_secret, derive_keys, resumption_binder
@@ -88,7 +62,7 @@ class Target:
         self.ledger = ledger
         self.policy = policy or Policy()
         self.clock = clock
-        self.now = time.time          # wall clock, for Checkpoint Token expiry
+        self.now = time.time          # wall clock for checkpoint expiry and signed heads
         self.limiter = RateLimiter(self.policy, clock)
 
     # -------------------------------------------------------------- setup
@@ -118,8 +92,7 @@ class Target:
         return cls(anchor, ledger, policy)
 
     def issue_token(self, suite: int = 1, hours: float = 24, label: str = "", address: str = "") -> str:
-        """Make a one-time enrollment bundle for one device. It contains a secret: deliver it
-        to the device privately (factory provisioning, a USB stick, a secure channel)."""
+        """A one-time enrollment bundle for one device. It holds a secret: deliver it privately."""
         get_suite(suite)
         secret = os.urandom(32)
         tid = self.ledger.add_token(secret, suite, hours, label)
@@ -129,7 +102,7 @@ class Target:
         return BUNDLE_PREFIX + base64.urlsafe_b64encode(json.dumps(bundle).encode()).decode().rstrip("=")
 
     def release(self, did: str, reason: str = "") -> None:
-        """Clear a quarantined (or any) device. It must enroll again with a new token."""
+        """Retire a device's identity, e.g. after a fork; it can enroll again with a new bundle."""
         d = self.ledger.get_device(did)
         if not d:
             raise KeyError(did)
@@ -144,9 +117,8 @@ class Target:
 
     # -------------------------------------------------------------- Sign-off
     def checkpoint(self, session: Session) -> Optional[bytes]:
-        """Sign-off: issue a Checkpoint Token for the device on this session (a CHECKPOINT
-        message to send inside the session). None if the session is no longer the device's
-        latest, i.e. its winding has moved on since; nothing is issued then."""
+        """Sign-off: a CHECKPOINT message for this session's device, or None if the device's
+        winding has moved on since the session began."""
         did = session.device_id.hex()
         ticket = os.urandom(16)
         expires = int(self.now() + self.policy.checkpoint_lifetime)
@@ -175,15 +147,14 @@ class Target:
             d.status, d.note = TRANSFERRED, note or "transferred to a new owner"
             self.ledger.put_device(d)
             self.ledger.drop_checkpoint(did)
-            self.ledger.log("transferred", did, detail)
-            seq = self.ledger.db.execute("SELECT MAX(seq) FROM events").fetchone()[0]
+            seq = self.ledger.log("transferred", did, detail)
         head = self.sign_head()
         return {"hum_history": 1, "event": self.ledger.event(seq), "head": head,
                 "proof": [h.hex() for h in self.ledger.inclusion_proof(seq, head["size"])]}
 
     def import_history(self, did: str, certificate: dict, previous_target_key: bytes) -> dict:
-        """Attach a history certificate from a device's previous owner to the identity that
-        replaced it here. Checked with nothing but the previous owner's Target public key."""
+        """Attach a previous owner's history certificate to the identity that replaced it here,
+        checked with nothing but that owner's Target public key."""
         head, e = certificate["head"], certificate["event"]
         if bytes.fromhex(head["target_key"]) != previous_target_key:
             raise ValueError("the certificate is not from the Target with that key")
@@ -198,7 +169,7 @@ class Target:
         if e["kind"] != "transferred":
             raise ValueError("not a transfer certificate")
         detail = json.loads(e["detail"])
-        key_type = {v: k for k, v in KEY_TYPE_NAMES.items()}[detail["key_type"]]
+        key_type = KEY_TYPES[detail["key_type"]]
         old_pub = bytes.fromhex(detail["public_key"])
         if device_id(key_type, old_pub).hex() != e["device"]:
             raise ValueError("the certificate's key does not match its device ID")
@@ -247,7 +218,7 @@ class Target:
 
 
 def checkpoint_sig_input(session_binding: bytes, checkpoint_body: bytes) -> bytes:
-    """What the Target signs for a Checkpoint Token: the token, tied to the session it came from."""
+    """What the Target signs for a Checkpoint Token: the token, bound to its session."""
     return sig_input(b"target checkpoint", sha256(session_binding, checkpoint_body))
 
 
@@ -287,8 +258,8 @@ class TargetHandshake:
     # -------------------------------------------------------------- helpers
     def _reject(self, reason: str, did: Optional[str], code: int = REJECT_DENIED, count: bool = True) -> bytes:
         self.state = "failed"
-        # Failures count against the peer's address only. Counting them against the device
-        # ID too would let anyone who knows a device's ID lock it out by failing in its name.
+        # Count failures against the address only: counting them per device ID would let anyone
+        # lock a device out by failing in its name.
         if count:
             self.t.limiter.fail(self.peer)
         self.t.ledger.log("refused", did, {"reason": reason, "peer": self.peer})
@@ -316,7 +287,7 @@ class TargetHandshake:
         return msg, session
 
     def _quarantine_fork(self, dev: DeviceRecord, presented_k: int):
-        """Someone holding the device's credentials presented a history we don't have."""
+        """The device's key proved a history the ledger doesn't have: quarantine the identity."""
         dev.status = QUARANTINED
         dev.note = f"fork: presented winding {presented_k}, ledger at {dev.k} (previous {dev.prev_k})"
         self.t.ledger.put_device(dev)
@@ -332,15 +303,14 @@ class TargetHandshake:
         k_new, w_new = base[0] + 1, winding.advance(base[1], self.z, th3)
         dev.prev_k, dev.prev_w = base
         dev.k, dev.w = k_new, w_new
-        dev.confirmed, dev.last_seen, dev.sessions = True, time.time(), dev.sessions + 1
+        dev.confirmed, dev.last_seen = True, time.time()
         self.t.ledger.put_device(dev)
         self.t.ledger.drop_checkpoint(self.did)       # used, or overtaken by this session
         self.t.ledger.log(kind, self.did, {"k": k_new, "peer": self.peer})
         return k_new, w_new
 
     def _proof_th(self, mtype: Msg, f: dict) -> tuple:
-        """Transcript hashes for a proof: th_mac (what the MAC covers) and th_sig (what the
-        signature covers: everything including the MAC)."""
+        """Transcript hashes: what the MAC covers, and what the signature or binder covers (the MAC too)."""
         if mtype == Msg.PROOF:
             th_mac = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=bytes(32)))
             th_sig = self.transcript.peek(encode(mtype, k=f["k"], flags=f["flags"], sig=b"", mac=f["mac"]))
@@ -431,8 +401,7 @@ class TargetHandshake:
             if not mac_equal(f["binder"], resumption_binder(cp["secret"], th_bind)):
                 return self._reject("bad checkpoint binder", self.did), None
             self.transcript.absorb(data)
-            # A checkpoint is only valid from the exact winding it was issued at, so nothing but
-            # the current state is acceptable; any other history from a checkpoint holder is a fork.
+            # A checkpoint is valid only at the winding it was issued at: any other history is a fork.
             if not (f["k"] == dev.k == cp["k"] and mac_equal(f["mac"], winding.proof(dev.w, th))):
                 return self._quarantine_fork(dev, f["k"])
             k_new, w_new = self._advance(dev, (dev.k, dev.w), "resumed", th3)
@@ -496,7 +465,7 @@ class TargetHandshake:
                 return self._reject("enrollment token already used", self.did), None
             now = time.time()
             self.t.ledger.put_device(DeviceRecord(self.did, h["key_type"], h["device_pub"], self.suite, ACTIVE,
-                                                  0, w0, None, None, False, self.tid, now, now, 0, None))
+                                                  0, w0, None, None, False, self.tid, now, now, None))
             self.t.ledger.drop_checkpoint(self.did)
             self.t.ledger.use_token(self.tid, self.did)
             detail = {"key_type": KEY_TYPE_NAMES[h["key_type"]], "suite": self.suite, "token": self.tid[:8],

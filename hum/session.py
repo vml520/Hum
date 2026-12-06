@@ -1,16 +1,7 @@
-"""The encrypted channel that follows a successful enrollment or session handshake.
+"""The encrypted channel after a handshake, and the secrets derived from it (SPEC §5.6, §5.13).
 
-Keys come from the handshake: HKDF over the key-exchange secret Z and the new winding state,
-salted with the final transcript hash. Each direction has its own key and IV. Every record
-carries a sequence number that must be exactly the next one expected, so records can't be
-replayed, dropped or reordered unnoticed. Nonces are IV XOR sequence number (as in TLS 1.3),
-so a nonce is never reused under a key.
-
-Exporters. Session.export(label, context, length) gives the application keying material that
-both ends compute identically and nobody else can (the design of TLS 1.3 exporters, RFC 8446
-§7.5): for example a pre-shared key for TLS or DTLS, a key for encrypting stored data, or a
-value that binds an application token to this session. Different labels or contexts give
-independent outputs, and none of them reveals the session's own keys.
+Each direction has its own key and IV. A record must carry exactly the next sequence number,
+and its nonce is IV XOR sequence number, as in TLS 1.3.
 """
 from __future__ import annotations
 
@@ -27,9 +18,8 @@ RECORD_AAD = b"hum/1 record"
 def derive_keys(z: bytes, w_new: bytes, transcript_hash: bytes) -> dict:
     okm = hkdf(z + w_new, transcript_hash, b"session keys", 88)
     return {"s2t_key": okm[0:32], "t2s_key": okm[32:64], "s2t_iv": okm[64:76], "t2s_iv": okm[76:88],
-            # Never used for encryption: the root of any Checkpoint Token issued at Sign-off.
+            # Roots of Checkpoint Tokens and of export(); never used to encrypt.
             "resumption_master": hkdf(z + w_new, transcript_hash, b"resumption master"),
-            # Never used for encryption either: the root of Session.export().
             "exporter_master": hkdf(z + w_new, transcript_hash, b"exporter master"),
             "binding": transcript_hash}
 
@@ -38,7 +28,7 @@ MAX_EXPORT = 255 * 32          # the most HKDF-SHA256 can expand
 
 
 def export_key(exporter_master: bytes, label: Union[str, bytes], context: bytes = b"", length: int = 32) -> bytes:
-    """Keying material for the application (see Session.export)."""
+    """Exporter output, as in TLS 1.3 (RFC 8446 §7.5); see Session.export."""
     if isinstance(label, str):
         label = label.encode()
     if not 1 <= len(label) <= 255:
@@ -52,8 +42,7 @@ def export_key(exporter_master: bytes, label: Union[str, bytes], context: bytes 
 
 # ------------------------------------------------------------------ Sign-off and resumption
 def checkpoint_secret(resumption_master: bytes, ticket: bytes) -> bytes:
-    """The secret behind a Checkpoint Token. Both ends derive it from the session; it never
-    travels."""
+    """The secret behind a Checkpoint Token; both ends derive it, so it never travels."""
     return hkdf(resumption_master, ticket, b"checkpoint secret")
 
 
@@ -83,9 +72,8 @@ class Session:
         self.closed = False
 
     def export(self, label: Union[str, bytes], context: bytes = b"", length: int = 32) -> bytes:
-        """Keying material for the application, identical at both ends of this session and
-        unknown to anyone else. Use a label naming your purpose (e.g. "myapp mqtt psk"), and
-        context for anything it should be bound to. 1 to 8160 bytes."""
+        """Keying material for the application, the same at both ends of this session only.
+        `label` names the purpose (e.g. "myapp mqtt psk"); `context` binds it to anything else."""
         return export_key(self._exporter_master, label, context, length)
 
     @staticmethod

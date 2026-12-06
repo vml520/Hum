@@ -8,8 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 from hum import Target, merkle
 from hum.ledger import CHAIN_START, _event_hash
 

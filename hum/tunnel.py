@@ -1,26 +1,9 @@
-"""Tunnels: carry any TCP protocol over Hum (MQTT, HTTP, Modbus/TCP, a database, ...), the way
-stunnel carries one over TLS, with nothing changed in the client or the server.
+"""Tunnels: TCP protocols (MQTT, HTTP, Modbus/TCP ...) carried over Hum, the way stunnel carries
+them over TLS (SPEC §5.14).
 
-    device                                                              Target host
-    app --TCP--> hum source tunnel ==== Hum session ====> hum target serve --forward --TCP--> service
-                 127.0.0.1:1883                                                       127.0.0.1:1883
+    app --TCP--> Tunnel (device) ==== one Hum session per connection ====> forwarder (Target) --TCP--> service
 
-Each TCP connection an app on the device opens becomes one Hum session, resumed from a
-Checkpoint Token when the device holds one (a full session otherwise), and signed off when
-the connection ends. So only enrolled, active devices ever reach the service, every
-connection is in the Target's ledger, and a cloned device is caught as usual.
-
-One Target can offer several services by name (mqtt=127.0.0.1:1883, http=127.0.0.1:8080). The
-first record of each tunnel session names the service; a forward without a name is the
-default. Half-closes are carried both ways, so request/response protocols that shut down
-their sending side work. With proxy_protocol the Target opens each service connection with a
-PROXY protocol v2 header (the HAProxy standard; HAProxy, nginx, Envoy and others read it): the
-device's network address, and the device ID in its unique-ID field, so the service knows
-which device is talking.
-
-Bind the device side to loopback (the default): any program that can reach the listening
-port uses the device's identity. Keep the service itself reachable only through the Target,
-or the tunnel can simply be bypassed.
+The first record of each session names the service; half-closes are carried both ways.
 """
 from __future__ import annotations
 
@@ -48,6 +31,20 @@ _NET_ERRORS = (ConnectionError, OSError, ProtocolError, asyncio.IncompleteReadEr
 
 PROXY_V2_SIGNATURE = b"\r\n\r\n\x00\r\nQUIT\n"
 PP2_TYPE_UNIQUE_ID = 0x05
+
+
+def _no_delay(writer) -> None:
+    sock = writer.get_extra_info("socket")
+    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+
+
+async def _close_stream(writer) -> None:
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except (ConnectionError, OSError):
+        pass
 
 
 # ------------------------------------------------------------------ both directions at once
@@ -124,14 +121,6 @@ class _Splice:
             await asyncio.gather(*pending, return_exceptions=True)
 
 
-async def _close_stream(writer) -> None:
-    writer.close()
-    try:
-        await writer.wait_closed()
-    except (ConnectionError, OSError):
-        pass
-
-
 # ------------------------------------------------------------------ Target side
 def parse_forwards(specs) -> Dict[str, Tuple[str, int]]:
     """["mqtt=127.0.0.1:1883", "127.0.0.1:8080"] -> {"mqtt": (...), "": (...)}; "" is the default."""
@@ -151,8 +140,7 @@ def parse_forwards(specs) -> Dict[str, Tuple[str, int]]:
 
 
 def proxy_v2_header(channel: Channel) -> bytes:
-    """A PROXY protocol v2 header: the device's address and port, the Target's, and the device
-    ID (as hex) in the unique-ID field."""
+    """A PROXY protocol v2 header: both ends' addresses, and the device ID in the unique-ID field."""
     tlv = bytes([PP2_TYPE_UNIQUE_ID]) + len(channel.device_id).to_bytes(2, "big") + channel.device_id.encode()
     src, dst = channel.writer.get_extra_info("peername"), channel.writer.get_extra_info("sockname")
     try:
@@ -169,8 +157,7 @@ def proxy_v2_header(channel: Channel) -> bytes:
 
 def forwarder(forwards: Dict[str, Tuple[str, int]], *, proxy_protocol: bool = False,
               idle_timeout: Optional[float] = TUNNEL_IDLE_TIMEOUT, close_timeout: float = CLOSE_TIMEOUT):
-    """The Target's side of tunnels, for serve_channels(): connects each tunnel session to the
-    TCP service it names."""
+    """The Target's side, for serve_channels(): connects each session to the service it names."""
     async def on_channel(channel: Channel) -> None:
         dev = channel.device_id[:12] + "…"
         kind, body = await channel._next(close_timeout)
@@ -217,17 +204,9 @@ async def serve_tunnels(target: Target, forwards, host: str = "127.0.0.1", port:
 
 
 # ------------------------------------------------------------------ device side
-def _no_delay(writer) -> None:
-    sock = writer.get_extra_info("socket")
-    if sock is not None and sock.family in (socket.AF_INET, socket.AF_INET6):
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-
-
 class Tunnel:
-    """The device's side: listens on local TCP ports and carries each connection over its own
-    Hum session to a service at the Target. Handshakes are taken one at a time (a device runs
-    one handshake at a time), and Checkpoint Tokens are kept between connections, in memory
-    for TPM devices, so connections after the first resume without signing."""
+    """The device's side: carries each local TCP connection over its own Hum session. It runs
+    one handshake at a time and keeps Checkpoint Tokens, so later connections resume."""
 
     def __init__(self, device: Device, address: Optional[str] = None, *,
                  idle_timeout: Optional[float] = TUNNEL_IDLE_TIMEOUT, close_timeout: float = CLOSE_TIMEOUT):
@@ -257,8 +236,7 @@ class Tunnel:
             self._settled.set()
 
     async def _connect(self) -> Channel:
-        # A client that reconnects at once (one HTTP request after another) would otherwise race
-        # the previous connection's sign-off and lose its Checkpoint Token to a full handshake.
+        # Let an ending connection sign off first, so this one can resume from its token.
         if self._ending:
             try:
                 await asyncio.wait_for(self._settled.wait(), SIGN_OFF_GRACE)

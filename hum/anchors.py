@@ -1,20 +1,10 @@
-"""Identity anchors: where a device's (or a Target's) private key lives.
+"""Identity anchors: where a device's or Target's private key lives (SPEC §5.10). An anchor
+gives out its public key and signs; the private key never leaves it.
 
-An anchor does exactly two things: give out its public key, and sign. The private key never
-leaves it. Hum's security depends on how well the anchor protects that key:
+    SoftwareAnchor   a PKCS#8 key file (mode 0600); whoever reads it can copy the identity
+    TpmAnchor        a P-256 key generated inside a TPM 2.0; its file loads into that TPM only
 
-    SoftwareAnchor   a key file on disk (`device.key`, mode 0600). Anyone who can read the file
-                     can copy the identity, so use it for development, for Targets on protected
-                     servers, and for devices with no secure hardware. The winding still
-                     detects a copied identity the first time both copies are used.
-
-    TpmAnchor        an ECDSA P-256 key generated inside a TPM 2.0 as non-exportable
-                     (`device.tpmkey`). The file holds only the blob the TPM encrypted for
-                     itself: copied anywhere else it is useless, so the identity cannot be
-                     copied at all. See tpm.py.
-
-Any object with `kind`, `key_type`, `public_bytes()` and `sign(msg)` works as an anchor, which
-is how other hardware (secure elements, HSMs) plugs in.
+Anything with `kind`, `key_type`, `public_bytes()` and `sign(msg)` can serve as an anchor.
 """
 from __future__ import annotations
 
@@ -93,10 +83,8 @@ class SoftwareAnchor:
 
 
 class TpmAnchor:
-    """An identity key that lives in a TPM 2.0. The key is created by the TPM with fixedTPM and
-    fixedParent set, so the TPM will never export it; Hum keeps only the TPM-encrypted blob,
-    which loads into the TPM that made it and nowhere else. Every signature is checked against
-    the public key before it is used, so a faulty or substituted TPM can't slip one through."""
+    """An identity key inside a TPM 2.0 (see tpm.py). Each signature is checked against the
+    public key before use, so a faulty or substituted TPM can't slip a bad one through."""
     kind = "tpm"
     key_type = P256
 

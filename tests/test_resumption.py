@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from conftest import World, run
+from conftest import World
 from hum import Device, ResumeDeclined
 from hum.crypto import kx_start
 from hum.ledger import ACTIVE, QUARANTINED

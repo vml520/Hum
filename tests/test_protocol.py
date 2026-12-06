@@ -1,7 +1,7 @@
 """The protocol working as intended: every suite and key type, the winding, sessions."""
 import pytest
 
-from conftest import World, run
+from conftest import World
 from hum.crypto import SUITES
 from hum.wire import ProtocolError
 
