@@ -16,9 +16,13 @@ from pathlib import Path
 
 import pytest
 
+from conftest import run
 from hum import Device, Target, Tunnel, connect, enroll, serve_channels, serve_tunnels
+from hum.ledger import EVERY_SERVICE
 from hum.session import MAX_EXPORT
+from hum.source import parse_bundle
 from hum.tunnel import PROXY_V2_SIGNATURE, parse_forwards, parse_listens
+from test_transfer import enroll_successor
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -78,12 +82,13 @@ class Rig:
         self.tmp = tmp_path
         self.closers = []
 
-    async def start(self, forwards, *, anchor="software", tpm=None, **options):
+    async def start(self, forwards, *, anchor="software", tpm=None, services=(EVERY_SERVICE,), **options):
         self.target = Target.init(self.tmp / "target")
         server = await serve_tunnels(self.target, forwards, "127.0.0.1", 0, **options)
         self.closers.append(server)
         self.port = server.sockets[0].getsockname()[1]
-        bundle = self.target.issue_token(2 if anchor == "tpm" else 1, 1, "unit", f"127.0.0.1:{self.port}")
+        bundle = self.target.issue_token(2 if anchor == "tpm" else 1, 1, "unit", f"127.0.0.1:{self.port}",
+                                         services=services)
         self.device, token = Device.create(self.tmp / "device", bundle, anchor=anchor, tpm=tpm)
         await (await enroll(self.device, token)).close()
         self.tunnel = Tunnel(self.device, idle_timeout=options.get("idle_timeout", 600),
@@ -246,6 +251,81 @@ def test_only_active_devices_reach_the_service(tmp_path):
         await rig.stop()
         return got
     assert asyncio.run(main()) == b"" and len(connections) == 1
+
+
+def test_devices_reach_only_the_services_granted_to_them(tmp_path):
+    connections = []
+
+    def tagger(tag):
+        async def handler(reader, writer):
+            connections.append(tag)
+            writer.write(tag + await reader.read())
+            await writer.drain()
+            writer.close()
+        return handler
+
+    async def main():
+        a, addr_a = await backend(tagger(b"A:"))
+        b, addr_b = await backend(tagger(b"B:"))
+        rig = await Rig(tmp_path).start([f"mqtt={addr_a}", f"http={addr_b}", addr_a], services=["mqtt"])
+        pm, ph, pd = await rig.listen("mqtt"), await rig.listen("http"), await rig.listen("")
+        out = [await exchange(p, b"hi") for p in (pm, ph, pd)]
+        assert rig.target.grant(rig.device.id, ["http"]) == ["http", "mqtt"]
+        out.append(await exchange(ph, b"hi"))                  # from its next connection
+        assert rig.target.revoke(rig.device.id, ["mqtt"]) == ["http"]
+        out.append(await exchange(pm, b"hi"))
+        await rig.stop()
+        return out, rig
+    out, rig = asyncio.run(main())
+    assert out == [b"A:hi", b"", b"", b"B:hi", b""]
+    assert connections == [b"A:", b"B:"]                     # refused services were never connected
+    refused = [e["detail"]["service"] for e in rig.target.ledger.events(rig.device.id, 1000)
+               if e["kind"] == "service refused"]
+    assert refused == ["http", "", "mqtt"]
+    assert rig.target.verify_ledger()["ok"]
+
+
+def test_enrollment_grants_the_tokens_services_and_rotation_keeps_them(world, tmp_path):
+    t = world.target
+    bundle = t.issue_token(1, 1, "a", "127.0.0.1:7300", services=["mqtt", "http"])
+    dev, token = Device.create(tmp_path / "a", bundle)
+    run(dev.enroll_handshake(token), t.handshake("10.0.0.9"))
+    assert t.ledger.services_of(dev.id) == ["http", "mqtt"] and t.ledger.allows(dev.id, "mqtt")
+    assert not t.ledger.allows(dev.id, "") and not t.ledger.allows(dev.id, "modbus")
+    assert t.grant(dev.id, [EVERY_SERVICE]) == [EVERY_SERVICE, "http", "mqtt"] and t.ledger.allows(dev.id, "modbus")
+    t.revoke(dev.id, [EVERY_SERVICE, "http"])
+    assert [e["kind"] for e in t.ledger.events(dev.id, 100)][-2:] == ["services granted", "services revoked"]
+    t.release(dev.id, "wiped")
+    again = parse_bundle(t.issue_token(1, 1, "a again", "127.0.0.1:7300", services=["modbus"]))
+    run(dev.enroll_handshake({"token_id": again["token_id"], "token": again["token"]}), t.handshake("10.0.0.9"))
+    assert t.ledger.services_of(dev.id) == ["modbus"]                     # re-enrolling starts from the token
+    succ = enroll_successor(world, tmp_path, dev, name="rotated")         # its token grants no services
+    assert t.ledger.services_of(succ.id) == ["modbus"]
+    with pytest.raises(TypeError):
+        t.grant(dev.id, "mqtt")                                         # a string, not a list of names
+    with pytest.raises(KeyError):
+        t.grant("00" * 16, ["mqtt"])
+    with pytest.raises(ValueError):
+        parse_forwards([f"{EVERY_SERVICE}=127.0.0.1:1"])
+
+
+def test_ledgers_from_before_service_permissions_keep_every_service(tmp_path):
+    t = Target.init(tmp_path / "t")
+    dev, token = Device.create(tmp_path / "d", t.issue_token(1, 1, "d", "127.0.0.1:7300"))
+    run(dev.enroll_handshake(token), t.handshake("10.0.0.1"))
+    unused = t.issue_token(1, 1, "later", "127.0.0.1:7300")
+    t.ledger.db.executescript("""DROP TABLE services;
+        CREATE TABLE old AS SELECT id, secret, suite, expires, used_by, created, label FROM tokens;
+        DROP TABLE tokens; ALTER TABLE old RENAME TO tokens;""")          # the ledger as v0.3 left it
+    t = Target.open(tmp_path / "t")
+    assert t.ledger.services_of(dev.id) == [EVERY_SERVICE] and t.ledger.allows(dev.id, "anything")
+    later, token = Device.create(tmp_path / "later", unused)
+    run(later.enroll_handshake(token), t.handshake("10.0.0.2"))
+    assert t.ledger.services_of(later.id) == [EVERY_SERVICE]
+    t = Target.open(tmp_path / "t")                                     # upgraded once, not at every open
+    grants = [e["detail"] for e in t.ledger.events(None, 1000) if e["kind"] == "services granted"]
+    assert grants == [{"services": [EVERY_SERVICE], "reason": "enrolled before service permissions"}]
+    assert t.verify_ledger()["ok"]
 
 
 def test_plain_sessions_cannot_use_a_tunnel_target(tmp_path):
@@ -476,8 +556,9 @@ def test_cli_tunnel(tmp_path):
                                       stdout=open(tmp_path / "target.log", "w"), stderr=subprocess.STDOUT))
         wait_port(web)
         wait_port(hum_port)
-        bundle = hum("target", "token", tmp_path / "t", "--address", f"127.0.0.1:{hum_port}").split()[0]
-        hum("source", "enroll", tmp_path / "d", bundle)
+        bundle = hum("target", "token", tmp_path / "t", "--address", f"127.0.0.1:{hum_port}",
+                     "--service", "web").split()[0]
+        dev_id = hum("source", "enroll", tmp_path / "d", bundle).split()[2]
         procs.append(subprocess.Popen([sys.executable, "-m", "hum", "source", "tunnel", str(tmp_path / "d"),
                                        f"{local}=web"], env=env, stdout=open(tmp_path / "device.log", "w"),
                                       stderr=subprocess.STDOUT))
@@ -494,3 +575,6 @@ def test_cli_tunnel(tmp_path):
     assert "forwarding web -> 127.0.0.1" in target_log and "tunnel to web 127.0.0.1" in target_log
     assert f"Tunnel 127.0.0.1:{local} -> web" in device_log and "resumed" in device_log
     assert "session" in hum("target", "log", tmp_path / "t")
+    assert "tunnel services: web" in hum("target", "devices", tmp_path / "t")
+    assert "may use: none" in hum("target", "revoke", tmp_path / "t", dev_id, "web")
+    assert "may use: every service" in hum("target", "grant", tmp_path / "t", dev_id, "*")

@@ -12,7 +12,7 @@ import time
 from . import __version__, merkle
 from .anchors import ANCHOR_KINDS, TpmAnchor
 from .crypto import KEY_TYPE_NAMES, KEY_TYPES, P256, SUITE_ALIASES, get_suite, verify
-from .ledger import ACTIVE, event_leaf
+from .ledger import ACTIVE, EVERY_SERVICE, event_leaf
 from .net import connect, enroll, serve
 from .source import Device, Rejected
 from .target import Target
@@ -47,10 +47,17 @@ def target_init(a):
 def target_token(a):
     t = Target.open(a.dir)
     suite = SUITE_ALIASES[a.suite]
-    bundle = t.issue_token(suite, a.hours, a.label, a.address)
+    bundle = t.issue_token(suite, a.hours, a.label, a.address, a.service or [])
     print(bundle)
-    print(f"\nOne-time enrollment bundle ({get_suite(suite).name}, valid {a.hours:g} h). It contains a secret:"
+    print(f"\nOne-time enrollment bundle ({get_suite(suite).name}, valid {a.hours:g} h, tunnel services: "
+          f"{_services_text(a.service or [])}). It contains a secret:"
           "\ngive it to the device privately, then run on the device:  hum source enroll DIR BUNDLE", file=sys.stderr)
+
+
+def _services_text(names) -> str:
+    if EVERY_SERVICE in names:
+        return "every service"
+    return ", ".join(n or "(default)" for n in sorted(names)) or "none"
 
 
 def _log_to_stdout():
@@ -104,6 +111,8 @@ def target_devices(a):
             line = f"replaces {succ['prev_id'][:12]}…; " + (
                 f"history from Target {h['from_target']}: {_history_text(h)}" if h else "no history imported")
             note = f"{note}\n{'':34} {line}" if note else line
+        line = f"tunnel services: {_services_text(t.ledger.services_of(d.id))}"
+        note = f"{note}\n{'':34} {line}" if note else line
         print(f"{d.id:34} {status:12} {d.k:>7}  {KEY_TYPE_NAMES[d.key_type]:8} {d.suite:<6} {_when(d.last_seen)}"
               + (f"\n{'':34} {note}" if note else ""))
 
@@ -230,6 +239,16 @@ def target_release(a):
     print(f"Released {a.device_id}. It must enroll again with a new bundle.")
 
 
+def target_grant(a):
+    names = Target.open(a.dir).grant(a.device_id, a.service)
+    print(f"Device {a.device_id[:12]}… may use: {_services_text(names)} (from its next connection).")
+
+
+def target_revoke(a):
+    names = Target.open(a.dir).revoke(a.device_id, a.service)
+    print(f"Device {a.device_id[:12]}… may use: {_services_text(names)} (from its next connection).")
+
+
 # ------------------------------------------------------------------ source commands
 def source_enroll(a):
     old = Device.load(a.replaces) if a.replaces else None
@@ -327,7 +346,10 @@ def build_parser() -> argparse.ArgumentParser:
     c = t.add_parser("token", help="issue a one-time enrollment bundle")
     c.add_argument("dir"); c.add_argument("--address", required=True, help="HOST:PORT devices will connect to")
     c.add_argument("--suite", choices=SUITE_ALIASES, default="x25519"); c.add_argument("--hours", type=float, default=24)
-    c.add_argument("--label", default=""); c.set_defaults(fn=target_token)
+    c.add_argument("--label", default="")
+    c.add_argument("--service", action="append", metavar="NAME",
+                   help=f"a tunnel service the device may use (repeat for several; {EVERY_SERVICE} for every service)")
+    c.set_defaults(fn=target_token)
     c = t.add_parser("serve", help="accept devices: an echo service, or tunnels to TCP services with --forward")
     c.add_argument("dir"); c.add_argument("--host", default="127.0.0.1"); c.add_argument("--port", type=int, default=7300)
     c.add_argument("--forward", action="append", metavar="[NAME=]HOST:PORT",
@@ -343,6 +365,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--verify", action="store_true"); c.set_defaults(fn=target_log)
     c = t.add_parser("release", help="retire a device's identity, e.g. after a fork; it can then enroll again")
     c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("--reason", default=""); c.set_defaults(fn=target_release)
+    c = t.add_parser("grant", help=f"let a device use tunnel services ({EVERY_SERVICE} for every service)")
+    c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("service", nargs="+")
+    c.set_defaults(fn=target_grant)
+    c = t.add_parser("revoke", help="stop a device using tunnel services")
+    c.add_argument("dir"); c.add_argument("device_id"); c.add_argument("service", nargs="+")
+    c.set_defaults(fn=target_revoke)
     c = t.add_parser("head", help="sign and print the ledger's Merkle tree head")
     c.add_argument("dir"); c.add_argument("--since", metavar="HEAD.json", help="add a consistency proof from this earlier head")
     c.set_defaults(fn=target_head)

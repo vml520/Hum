@@ -1,4 +1,5 @@
-"""The Target: issues enrollment bundles, verifies devices, keeps the ledger, opens sessions.
+"""The Target: issues enrollment bundles, verifies devices, keeps the ledger, opens sessions,
+and decides which tunnel services each device may use (SPEC §5.14).
 
 TargetHandshake is sans-IO (bytes in, bytes out), so any transport can carry it. The rules it
 applies are in SPEC: winding checks, forks and resumption in §5.9, change of owner in §5.12.
@@ -91,11 +92,13 @@ class Target:
         ledger = Ledger(d / "ledger.sqlite", (d / "ledger.key").read_bytes())
         return cls(anchor, ledger, policy)
 
-    def issue_token(self, suite: int = 1, hours: float = 24, label: str = "", address: str = "") -> str:
-        """A one-time enrollment bundle for one device. It holds a secret: deliver it privately."""
+    def issue_token(self, suite: int = 1, hours: float = 24, label: str = "", address: str = "",
+                    services=()) -> str:
+        """A one-time enrollment bundle for one device, which may then use these tunnel services.
+        It holds a secret: deliver it privately."""
         get_suite(suite)
         secret = os.urandom(32)
-        tid = self.ledger.add_token(secret, suite, hours, label)
+        tid = self.ledger.add_token(secret, suite, hours, label, _service_names(services))
         bundle = {"v": 1, "address": address, "suite": suite, "target_key_type": self.anchor.key_type,
                   "target_pub": base64.b64encode(self.anchor.public_bytes()).decode(),
                   "token_id": tid, "token": base64.b64encode(secret).decode(), "expires": time.time() + hours * 3600}
@@ -111,6 +114,35 @@ class Target:
             self.ledger.put_device(d)
             self.ledger.drop_checkpoint(did)
             self.ledger.log("released", did, {"reason": d.note})
+
+    # -------------------------------------------------------------- tunnel services
+    def grant(self, did: str, services) -> list:
+        """Let a device use these tunnel services from its next connection; returns all it may use."""
+        return self._change_services(did, services, grant=True)
+
+    def revoke(self, did: str, services) -> list:
+        """Stop a device using these services from its next connection; returns what it may still use."""
+        return self._change_services(did, services, grant=False)
+
+    def _change_services(self, did: str, services, grant: bool) -> list:
+        names = set(_service_names(services))
+        with self.ledger.transaction():
+            if not self.ledger.get_device(did):
+                raise KeyError(did)
+            have = set(self.ledger.services_of(did))
+            new = have | names if grant else have - names
+            if new != have:
+                self.ledger.set_services(did, new)
+                self.ledger.log("services granted" if grant else "services revoked", did,
+                                {"services": sorted(new ^ have)})
+        return sorted(new)
+
+    def authorize(self, did: str, service: str) -> bool:
+        """May this device use this service? A refusal is logged."""
+        if self.ledger.allows(did, service):
+            return True
+        self.ledger.log("service refused", did, {"service": service})
+        return False
 
     def handshake(self, peer: str = "") -> "TargetHandshake":
         return TargetHandshake(self, peer)
@@ -215,6 +247,12 @@ class Target:
         return {"ok": chain_ok and tree_ok and not bad_heads, "events": n, "chain_ok": chain_ok,
                 "first_bad_event": bad, "merkle_ok": tree_ok, "root": self.ledger.root(n).hex() if tree_ok else None,
                 "heads": len(heads), "bad_heads": bad_heads}
+
+
+def _service_names(services) -> list:
+    if isinstance(services, str):
+        raise TypeError("services is a list of names")
+    return sorted(set(services))
 
 
 def checkpoint_sig_input(session_binding: bytes, checkpoint_body: bytes) -> bytes:
@@ -468,6 +506,7 @@ class TargetHandshake:
                                                   0, w0, None, None, False, self.tid, now, now, None))
             self.t.ledger.drop_checkpoint(self.did)
             self.t.ledger.use_token(self.tid, self.did)
+            services = set(tok["services"])
             detail = {"key_type": KEY_TYPE_NAMES[h["key_type"]], "suite": self.suite, "token": self.tid[:8],
                       "peer": self.peer}
             if prev_id:
@@ -475,9 +514,12 @@ class TargetHandshake:
                 self.t.ledger.put_succession(self.did, prev_id, f["prev_key_type"], f["prev_pub"])
                 old = self.t.ledger.get_device(prev_id)
                 if old and old.status == ACTIVE:        # a key rotation with the same owner
+                    services |= set(self.t.ledger.services_of(prev_id))
                     old.status, old.note = RELEASED, f"replaced by {self.did}"
                     self.t.ledger.put_device(old)
                     self.t.ledger.drop_checkpoint(prev_id)
                     self.t.ledger.log("released", prev_id, {"reason": old.note})
+            self.t.ledger.set_services(self.did, services)     # re-enrolling starts from the token's
+            detail["services"] = sorted(services)
             self.t.ledger.log("enrolled", self.did, detail)
         return self._ack(0, w0)

@@ -206,6 +206,32 @@ def test_a_clone_resuming_after_the_original_is_caught(world):
     assert world.target.ledger.get_checkpoint(dev.id) is None
 
 
+def test_two_holders_of_one_checkpoint_racing_to_resume(world):
+    """The original and a copy resume at once, message by message. The Target's transaction lets
+    exactly one use the token; the copy's history still shows as a fork (§5.9)."""
+    dev = world.new_device()
+    world.sign_off(dev, world.session(dev))
+    clone = world.clone(dev, "clone")
+    k = world.record(dev).k
+    hs = [dev.resume_handshake(), clone.resume_handshake()]
+    ths = [world.target.handshake("10.0.0.1"), world.target.handshake("10.0.0.2")]
+    challenges = [t.receive(h.hello())[0] for h, t in zip(hs, ths)]     # both pass RESUME: the token is there
+    proofs = [h.on_challenge(c) for h, c in zip(hs, challenges)]
+    replies = [t.receive(p) for t, p in zip(ths, proofs)]
+    assert [decode(r)[0] for r, _ in replies] == [Msg.ACK, Msg.REJECT] and replies[1][1] is None
+    hs[0].on_ack(replies[0][0])
+    with pytest.raises(Rejected):
+        hs[1].on_ack(replies[1][0])
+    for h in hs:
+        h.abort()
+    assert kinds(world, dev).count("resumed") == 1 and world.record(dev).k == dev.winding.k == k + 1
+    assert world.target.ledger.get_checkpoint(dev.id) is None
+    world.session(clone)                     # accepted once, as a lost acknowledgment would be
+    with pytest.raises(Rejected):
+        world.session(dev)                   # then the two histories meet
+    assert world.record(dev).status == QUARANTINED
+
+
 def test_release_and_quarantine_revoke_checkpoints(world):
     dev = world.new_device()
     world.sign_off(dev, world.session(dev))

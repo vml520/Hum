@@ -133,11 +133,12 @@ The certificate is accepted only for the identity the device proved it held, and
 
 ## Tunnels: MQTT, HTTP, Modbus over Hum
 
-A tunnel carries any TCP protocol over Hum, the way stunnel carries one over TLS. The client and the server stay exactly as they are; only enrolled, active devices get through, and every connection is in the ledger.
+A tunnel carries any TCP protocol over Hum, the way stunnel carries one over TLS. The client and the server stay exactly as they are; only enrolled, active devices get through, each to the services granted to it, and every connection is in the ledger.
 
 ```sh
 # On the server, next to your MQTT broker and web service (both listening on 127.0.0.1 only)
 hum target serve ./target --host 0.0.0.0 --forward mqtt=127.0.0.1:1883 --forward http=127.0.0.1:8080
+hum target grant ./target DEVICE_ID mqtt http      # devices may use only the services granted to them
 
 # On the device
 hum source tunnel ./device 1883=mqtt 8080=http
@@ -146,6 +147,8 @@ hum source tunnel ./device 1883=mqtt 8080=http
 mosquitto_pub -h 127.0.0.1 -p 1883 -t sensors/temp -m 21.5
 curl http://127.0.0.1:8080/
 ```
+
+Grant a new device its services when you issue its bundle (`hum target token ... --service mqtt --service http`), or later with `hum target grant` and `hum target revoke`; `*` grants every service, and `hum target devices` lists each device's. A device asking for any other service is refused, and the refusal is logged.
 
 Each connection is its own Hum session; after the first, connections resume from a Checkpoint Token, so the device doesn't sign again. Add `--proxy-protocol` on the server to tell each service which device is connecting: a standard PROXY protocol v2 header (read by HAProxy, nginx, Envoy and others) carries the device's address and its device ID. Two rules: keep services reachable only through the Target, and keep the device's tunnel on loopback (the default), since any program that can reach it uses the device's identity.
 
@@ -178,7 +181,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Tunnels from Python: `serve_tunnels(target, ["mqtt=127.0.0.1:1883"])` on the server, and `Tunnel(device)` with `await tunnel.listen("127.0.0.1", 1883, "mqtt")` on the device. For your own protocol on top of sessions, `serve_channels(target, on_channel)` hands you each authenticated `Channel`.
+Tunnels from Python: `serve_tunnels(target, ["mqtt=127.0.0.1:1883"])` on the server with `target.grant(device_id, ["mqtt"])` (or `services=["mqtt"]` on `issue_token`), and `Tunnel(device)` with `await tunnel.listen("127.0.0.1", 1883, "mqtt")` on the device. For your own protocol on top of sessions, `serve_channels(target, on_channel)` hands you each authenticated `Channel`, and `Target.authorize()` applies the same grants to services you name yourself.
 
 The handshake itself is transport-independent: `Target.handshake()` and `Device.session_handshake()` turn bytes into bytes, so Hum can run over any link that delivers messages in order (serial links, message queues) as well as the included TCP transport.
 
@@ -195,7 +198,7 @@ pytest
 
 [CONTRIBUTING.md](CONTRIBUTING.md) has the rules for documentation and code comments, and the release checklist; `tests/test_docs.py` checks the rules a machine can check.
 
-The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; forged history certificates and succession proofs; devices that are no longer active trying to reach tunneled services; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
+The tests attack the protocol directly: replayed and altered messages, a man in the middle, impostor Targets and devices, clones in every order, restored backups, lost acknowledgments, crashes, downgrade attempts, lockout attempts, and fuzzed input; reused, expired, forged and copied Checkpoint Tokens; forged history certificates and succession proofs; devices that are no longer active, or weren't granted the service, trying to reach tunneled services; two holders of one Checkpoint Token racing to resume; and edited, deleted and rewritten ledger history. The TPM tests start their own swtpm processes and are skipped if swtpm isn't installed (set `HUM_REQUIRE_SWTPM=1` to make that a failure, as CI does). The tunnel tests run HTTP and, if [mosquitto](https://mosquitto.org) is installed, a real MQTT broker and its standard clients through a tunnel (`HUM_REQUIRE_MOSQUITTO=1` requires it).
 
 ```
 hum/
@@ -219,9 +222,9 @@ examples/      demo.py
 ## Roadmap
 
 - **v0.3 (current):** change of owner, tunnels for TCP protocols, exporters
-- **v0.4:** releases and project basics: PyPI with signed releases, changelog and compatibility policy, test vectors, fuzzing, type checking
+- **v0.4:** releases and project basics: PyPI with signed releases, changelog and compatibility policy, test vectors, fuzzing, type checking; per-device service permissions (already in the repository)
 - **v0.5:** operating a Target: safe backup and restore, Target key rotation, high availability, logging and metrics, packaging for servers, key update in long sessions
-- **v0.6:** devices and constrained networks: Rust/C implementation, CoAP/LwM2M over UDP and LoRaWAN via EDHOC/OSCORE or DTLS, reverse tunnels, per-device service permissions, attestation, secure elements
+- **v0.6:** devices and constrained networks: Rust/C implementation, CoAP/LwM2M over UDP and LoRaWAN via EDHOC/OSCORE or DTLS, reverse tunnels, attestation, secure elements
 - **v0.7:** fleet tools: daemon API and the Sentinel dashboard
 - **v1.0:** independent audit and formal model; wire format frozen
 

@@ -3,7 +3,8 @@ them over TLS (SPEC §5.14).
 
     app --TCP--> Tunnel (device) ==== one Hum session per connection ====> forwarder (Target) --TCP--> service
 
-The first record of each session names the service; half-closes are carried both ways.
+The first record of each session names the service, which the device must have been granted;
+half-closes are carried both ways.
 """
 from __future__ import annotations
 
@@ -14,6 +15,7 @@ import socket
 import time
 from typing import Dict, Optional, Tuple
 
+from .ledger import EVERY_SERVICE
 from .net import _CLOSE, _DATA, _EOF, _OPEN, Channel, connect, serve_channels, split_address
 from .source import Device, DeviceBusy
 from .target import Target
@@ -128,6 +130,8 @@ def parse_forwards(specs) -> Dict[str, Tuple[str, int]]:
     for spec in specs:
         name, eq, addr = spec.rpartition("=")
         name = name if eq else ""
+        if name == EVERY_SERVICE:
+            raise ValueError(f"{EVERY_SERVICE} means every service in a grant; it can't name one")
         if name in out:
             raise ValueError(f"service {name or '(default)'} is forwarded twice")
         host, port = split_address(addr, 0)
@@ -157,7 +161,8 @@ def proxy_v2_header(channel: Channel) -> bytes:
 
 def forwarder(forwards: Dict[str, Tuple[str, int]], *, proxy_protocol: bool = False,
               idle_timeout: Optional[float] = TUNNEL_IDLE_TIMEOUT, close_timeout: float = CLOSE_TIMEOUT):
-    """The Target's side, for serve_channels(): connects each session to the service it names."""
+    """The Target's side, for serve_channels(): connects each session to the service it names, if
+    the device may use it."""
     async def on_channel(channel: Channel) -> None:
         dev = channel.device_id[:12] + "…"
         kind, body = await channel._next(close_timeout)
@@ -169,6 +174,9 @@ def forwarder(forwards: Dict[str, Tuple[str, int]], *, proxy_protocol: bool = Fa
         name = body.decode("utf-8", "replace")
         if name not in forwards:
             log.warning("%s  asked for unknown service %r; closed", dev, name)
+            return
+        if not channel.target.authorize(channel.device_id, name):
+            log.warning("%s  may not use service %r; closed", dev, name)
             return
         host, port = forwards[name]
         label = f"{name + ' ' if name else ''}{host}:{port}"

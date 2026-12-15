@@ -261,9 +261,10 @@ A tunnel carries a TCP connection over a Hum session, the way stunnel carries on
 
 - **Device side** (`hum source tunnel DIR [HOST:]PORT[=NAME]`): listens on local ports, loopback by default. Each accepted connection opens its own Hum session (resumed from a Checkpoint Token when the device holds one), sends an *open* record naming the service, then copies bytes both ways. When both directions have ended it signs off, so the next connection resumes. One process takes handshakes one at a time and keeps tokens between connections (in memory for TPM devices); a connection that arrives while another is signing off waits for it briefly (up to 0.5 s) so it can resume.
 - **Target side** (`hum target serve DIR --forward [NAME=]HOST:PORT`): an authenticated session whose first record is *open* is connected to the named TCP service (a forward without a name is the default); an unknown name, or any other first record, closes the session. With `--proxy-protocol` the Target first sends a PROXY protocol v2 header (the HAProxy standard): the device's network address and port, the Target's, and the device ID in hex in the `PP2_TYPE_UNIQUE_ID` (0x05) field.
+- **Permissions:** the Target forwards a session only to a service its device has been granted; otherwise it logs `service refused` and closes the session. An enrollment token names the services its device starts with (`hum target token --service NAME`, repeatable); `hum target grant` and `hum target revoke` change them, from the device's next connection. A grant of `*` covers every service, and the default service (a forward without a name) is the empty name. A key rotation (§5.12) keeps the replaced identity's services; any other enrollment, including re-enrollment after a release, starts from its token's. Grants and revocations are ledger events (`services granted`, `services revoked`). In a ledger created before permissions existed, every device and every unused token keeps every service, and one `services granted` event per device records it.
 - **Ending:** an end-of-TCP-data becomes an *end of data* record and is passed on as a half-close (`shutdown(SHUT_WR)`). Once one direction has ended, the other may stay silent for at most the close timeout (30 s) before the connection is closed. A connection with no traffic in either direction for the idle timeout (default 600 s; 0 for never) is closed. An error on either side closes both.
 
-Only enrolled, active devices reach a service, each tunnel connection is a session in the ledger, and clones are caught as for any session. Two limits follow from the design: any program that can reach the device's listening port uses the device's identity, and the service must be reachable only through the Target, or the tunnel can be bypassed.
+Only enrolled, active devices reach a service, and only the services granted to them; each tunnel connection is a session in the ledger, and clones are caught as for any session. Two limits follow from the design: any program that can reach the device's listening port uses the device's identity, and the service must be reachable only through the Target, or the tunnel can be bypassed.
 
 ---
 
@@ -283,7 +284,7 @@ Only enrolled, active devices reach a service, each tunnel connection is a sessi
 | **Rollback** | Signed State Acknowledgments and Checkpoint Tokens; old states are forks | Tested |
 | **Resumption abuse** | Checkpoint Tokens are single-use, expire, are bound to the winding count and revoked by any other session; the Target still signs; fresh key exchange; a token holder with another history is a fork | Tested: reuse, expiry, revocation, forged or misplaced tokens, altered binders, clones resuming first or second, ticket guessing |
 | **Ownership transfer abuse** | Succession proofs signed by the old and the new key; history certificates checked against the previous owner's signed log and bound to the key the device proved it held | Tested: forged and altered certificates, a history attached to another identity, claiming a predecessor without its key, reused or altered succession signatures |
-| **Unauthorized use of tunneled services** | Each tunnel connection is a full or resumed session; only active devices are forwarded | Tested: a released device, and a session that names no service, never reach the service |
+| **Unauthorized use of tunneled services** | Each tunnel connection is a full or resumed session; only active devices are forwarded, and only to services granted to them | Tested: a released device, a session that names no service, and a device asking for a service it wasn't granted never reach the service |
 | **Ledger rewriting** | Hash chain, Merkle tree, Target-signed heads kept by auditors, consistency proofs | Tested: edited and deleted events; an operator rewriting history with the real keys is exposed by an earlier head |
 | **Tampering** | Strict parsing, signatures, AEAD | Tested: every message, bit by bit; fuzzing |
 | **Downgrade** | Suite fixed at enrollment; version byte fixed | Tested |
@@ -306,7 +307,8 @@ See `SECURITY.md` for the full threat model and limitations.
 **Administrative controls (layered defense):**
 - Rate limiting per network address (default 10 failures / 60 s → 5-minute cooldown).
 - Release and re-enrollment by an operator (`hum target release`, then a new token).
-- Forensic log of every enrollment, session, sign-off, resumption, refusal, fork, release, transfer and history import, hash-chained and in a Merkle tree, so edits are detectable (`hum target log --verify`) and provable to outsiders through signed heads (`hum target head`, `hum audit`).
+- Tunnel services per device (`hum target grant`, `hum target revoke`).
+- Forensic log of every enrollment, session, sign-off, resumption, refusal, fork, release, transfer, history import, and grant, revocation or refusal of a tunnel service, hash-chained and in a Merkle tree, so edits are detectable (`hum target log --verify`) and provable to outsiders through signed heads (`hum target head`, `hum audit`).
 
 ---
 
@@ -315,13 +317,14 @@ See `SECURITY.md` for the full threat model and limitations.
 | Component | Status |
 |---|---|
 | `hum` Python package (Source + Target, sans-IO handshake, asyncio TCP) | **v0.1** |
-| `hum` CLI — `target init / token / serve / devices / log / release / head / prove / transfer / import-history`, `source enroll / send / tunnel / status`, `tpm check`, `audit` | **v0.1–v0.3** |
+| `hum` CLI — `target init / token / serve / devices / log / release / grant / revoke / head / prove / transfer / import-history`, `source enroll / send / tunnel / status`, `tpm check`, `audit` | **v0.1–v0.4** |
 | TPM 2.0 anchor (tested against swtpm), `--anchor tpm`, `hum tpm check` | **v0.2** |
 | Sign-off with Checkpoint Tokens and resumption | **v0.2** |
 | Merkle ledger with signed heads, inclusion and consistency proofs, offline audit | **v0.2** |
 | Change of owner: history certificates and succession proofs (`target transfer`, `target import-history`, `source enroll --replaces`); key rotation | **v0.3** |
 | Tunnels for TCP protocols (MQTT, HTTP, Modbus/TCP ...), named services, PROXY protocol v2 (tested with mosquitto and HTTP) | **v0.3** |
 | Exporters: application keys bound to a session (e.g. a TLS/DTLS pre-shared key) | **v0.3** |
+| Per-device permissions for tunnel services (`target token --service`, `target grant / revoke`) | **v0.4** |
 | Structured logging, metrics (e.g. Prometheus), health check | planned (v0.5) |
 | Rust implementation with a C interface for embedded devices | planned (v0.6) |
 | Secure element anchors (e.g. ATECC608, SE050), TPM attestation | planned (v0.6) |
@@ -373,11 +376,11 @@ Resumption removes exactly one thing, the device's signature, so it matters in p
 
 Planned, in order:
 
-**v0.4 — Releases and project basics.** Published on PyPI through an automated, signed release (trusted publishing, build provenance); a CHANGELOG and a compatibility policy for the wire format; published test vectors so other implementations can check themselves; fuzzing of the message decoder; linting and type checking in CI, with type hints shipped for library users; dependency scanning; a code of conduct, review and release steps in CONTRIBUTING, and an API reference.
+**v0.4 — Releases and project basics.** Published on PyPI through an automated, signed release (trusted publishing, build provenance); a CHANGELOG and a compatibility policy for the wire format; published test vectors so other implementations can check themselves; fuzzing of the message decoder; linting and type checking in CI, with type hints shipped for library users; dependency scanning; a code of conduct, review and release steps in CONTRIBUTING, and an API reference. Already in the repository: per-device permissions for tunnel services (§5.14).
 
 **v0.5 — Operating a Target.** Backup and restore of the ledger that doesn't turn every device into an apparent fork (a restored ledger is behind the devices' windings); Target key rotation and recovery after compromise; high availability beyond one SQLite file; structured logging, metrics and a health check; a config file, a systemd unit and a container image; key update within long sessions.
 
-**v0.6 — Devices and constrained networks.** A Rust device implementation with a C interface for microcontrollers; Hum identity paired with the standards built for constrained networks (EDHOC/OSCORE or DTLS) for CoAP and LwM2M over UDP and for low-power radio networks such as LoRaWAN, with Hum providing identity, history and change of owner; reverse tunnels for services on the device (e.g. a Modbus server reached from a central master); per-device permissions for tunnel services; device attestation (TPM quotes); secure element anchors (e.g. ATECC608, SE050).
+**v0.6 — Devices and constrained networks.** A Rust device implementation with a C interface for microcontrollers; Hum identity paired with the standards built for constrained networks (EDHOC/OSCORE or DTLS) for CoAP and LwM2M over UDP and for low-power radio networks such as LoRaWAN, with Hum providing identity, history and change of owner; reverse tunnels for services on the device (e.g. a Modbus server reached from a central master); device attestation (TPM quotes); secure element anchors (e.g. ATECC608, SE050).
 
 **v0.7 — Fleet tools.** A Target daemon API (REST/gRPC) and the Sentinel dashboard: fleet view, fork and drift alerts, log export.
 

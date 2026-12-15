@@ -1,6 +1,7 @@
-"""The Target's ledger (SQLite): devices, enrollment tokens, Checkpoint Tokens, successions and
-the event log. Secrets are encrypted at rest under a key kept outside the database. Events
-form a hash chain and are the leaves of a Merkle tree (merkle.py).
+"""The Target's ledger (SQLite): devices, enrollment tokens, Checkpoint Tokens, successions,
+the tunnel services each device may use, and the event log. Secrets are encrypted at rest under
+a key kept outside the database. Events form a hash chain and are the leaves of a Merkle tree
+(merkle.py).
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ CREATE TABLE IF NOT EXISTS devices(
   confirmed INTEGER NOT NULL DEFAULT 0, token_id TEXT, created REAL, last_seen REAL, note TEXT);
 CREATE TABLE IF NOT EXISTS tokens(
   id TEXT PRIMARY KEY, secret BLOB NOT NULL, suite INTEGER NOT NULL, expires REAL NOT NULL,
-  used_by TEXT, created REAL, label TEXT);
+  used_by TEXT, created REAL, label TEXT, services TEXT);
 CREATE TABLE IF NOT EXISTS events(
   seq INTEGER PRIMARY KEY, ts REAL NOT NULL, device TEXT, kind TEXT NOT NULL,
   detail TEXT NOT NULL, prev TEXT NOT NULL, hash TEXT NOT NULL);
@@ -34,6 +35,8 @@ CREATE TABLE IF NOT EXISTS heads(
 CREATE TABLE IF NOT EXISTS successions(
   device TEXT PRIMARY KEY, prev_id TEXT NOT NULL, prev_key_type INTEGER NOT NULL, prev_pub BLOB NOT NULL,
   history TEXT);
+CREATE TABLE IF NOT EXISTS services(
+  device TEXT NOT NULL, service TEXT NOT NULL, PRIMARY KEY(device, service));
 CREATE TABLE IF NOT EXISTS checkpoints(
   device TEXT PRIMARY KEY, ticket TEXT NOT NULL, secret BLOB NOT NULL, k INTEGER NOT NULL,
   expires REAL NOT NULL, created REAL NOT NULL);
@@ -41,6 +44,7 @@ CREATE TABLE IF NOT EXISTS checkpoints(
 CHAIN_START = "0" * 64
 
 ACTIVE, QUARANTINED, RELEASED, TRANSFERRED = "active", "quarantined", "released", "transferred"
+EVERY_SERVICE = "*"           # a grant of this name covers every tunnel service (SPEC §5.14)
 
 
 @dataclass
@@ -68,9 +72,26 @@ class Ledger:
         self.db = sqlite3.connect(str(path), isolation_level=None)
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA synchronous=FULL")
+        had_services = self._has_table("services")
         self.db.executescript(SCHEMA)
         self._aead = ChaCha20Poly1305(key)
         self._merkle_catch_up()                  # v0.1 ledgers have no Merkle tree yet
+        if not had_services:
+            self._services_catch_up()
+
+    def _has_table(self, name: str) -> bool:
+        return self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+    def _services_catch_up(self) -> None:
+        """v0.3 ledgers have no service permissions: their devices keep every service, and their
+        unused tokens (services NULL) grant every service at enrollment."""
+        with self.transaction():
+            if "services" not in [r[1] for r in self.db.execute("PRAGMA table_info(tokens)")]:
+                self.db.execute("ALTER TABLE tokens ADD COLUMN services TEXT")
+            for (did,) in self.db.execute("SELECT id FROM devices ORDER BY created").fetchall():
+                self.set_services(did, [EVERY_SERVICE])
+                self.log("services granted", did, {"services": [EVERY_SERVICE],
+                                                   "reason": "enrolled before service permissions"})
 
     # -------------------------------------------------------------- secrets at rest
     def _seal(self, where: str, value: bytes) -> bytes:
@@ -86,19 +107,24 @@ class Ledger:
         return _Tx(self.db)
 
     # -------------------------------------------------------------- tokens
-    def add_token(self, secret: bytes, suite: int, hours: float, label: str = "") -> str:
+    def add_token(self, secret: bytes, suite: int, hours: float, label: str = "", services=()) -> str:
         tid = os.urandom(16).hex()
-        self.db.execute("INSERT INTO tokens(id, secret, suite, expires, used_by, created, label) VALUES(?,?,?,?,?,?,?)",
-                        (tid, self._seal("token|" + tid, secret), suite, time.time() + hours * 3600, None, time.time(), label))
-        self.log("token issued", None, {"token": tid[:8], "suite": suite, "label": label})
+        services = sorted(set(services))
+        self.db.execute("INSERT INTO tokens(id, secret, suite, expires, used_by, created, label, services) "
+                        "VALUES(?,?,?,?,?,?,?,?)", (tid, self._seal("token|" + tid, secret), suite,
+                                                    time.time() + hours * 3600, None, time.time(), label,
+                                                    json.dumps(services)))
+        self.log("token issued", None, {"token": tid[:8], "suite": suite, "label": label, "services": services})
         return tid
 
     def get_token(self, tid: str) -> Optional[dict]:
-        row = self.db.execute("SELECT id, secret, suite, expires, used_by FROM tokens WHERE id=?", (tid,)).fetchone()
+        row = self.db.execute("SELECT id, secret, suite, expires, used_by, services FROM tokens WHERE id=?",
+                              (tid,)).fetchone()
         if not row:
             return None
         return {"id": row[0], "secret": self._open("token|" + row[0], row[1]), "suite": row[2],
-                "expires": row[3], "used_by": row[4]}
+                "expires": row[3], "used_by": row[4],
+                "services": json.loads(row[5]) if row[5] is not None else [EVERY_SERVICE]}
 
     def use_token(self, tid: str, device: str) -> None:
         self.db.execute("UPDATE tokens SET used_by=? WHERE id=?", (device, tid))
@@ -123,6 +149,18 @@ class Ledger:
 
     def devices(self) -> list:
         return [self.get_device(r[0]) for r in self.db.execute("SELECT id FROM devices ORDER BY created")]
+
+    # -------------------------------------------------------------- tunnel services (SPEC §5.14)
+    def services_of(self, did: str) -> list:
+        return [r[0] for r in self.db.execute("SELECT service FROM services WHERE device=? ORDER BY service", (did,))]
+
+    def set_services(self, did: str, services) -> None:
+        self.db.execute("DELETE FROM services WHERE device=?", (did,))
+        self.db.executemany("INSERT INTO services(device, service) VALUES(?,?)", [(did, s) for s in set(services)])
+
+    def allows(self, did: str, service: str) -> bool:
+        return self.db.execute("SELECT 1 FROM services WHERE device=? AND service IN (?,?)",
+                               (did, service, EVERY_SERVICE)).fetchone() is not None
 
     # -------------------------------------------------------------- succession (change of owner)
     def put_succession(self, did: str, prev_id: str, prev_key_type: int, prev_pub: bytes) -> None:
